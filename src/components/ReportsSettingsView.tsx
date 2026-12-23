@@ -21,15 +21,17 @@ import {
   Save
 } from "lucide-react";
 import { InstituteSettings, Teacher, Student, Batch, FeeInstallment, AttendanceRecord } from "../types";
-import { doc, setDoc, updateDoc, deleteDoc, serverTimestamp, collection, query, where, getDocs, addDoc, onSnapshot, writeBatch } from "firebase/firestore";
-import { createUserWithEmailAndPassword, signInWithEmailAndPassword } from "firebase/auth";
-import { auth, secondaryAuth, db } from "../firebase";
+import { doc, setDoc, updateDoc, deleteDoc, serverTimestamp, collection, query, where, getDocs, onSnapshot, writeBatch } from "firebase/firestore";
+import { signInWithEmailAndPassword, sendPasswordResetEmail, createUserWithEmailAndPassword, signOut } from "firebase/auth";
+import { auth, db, secondaryAuth } from "../firebase";
+import { authFetch, safeCell } from "../utils";
 
 interface ReportsSettingsViewProps {
   settings: InstituteSettings;
   onUpdateSettings: (s: InstituteSettings) => Promise<any>;
   teachers: Teacher[];
   onAddTeacherState: (t: Teacher) => void;
+  onUpdateTeacherState?: (t: Teacher) => void;
   onDeleteTeacherState?: (id: string) => void;
   batches: Batch[];
   students: Student[];
@@ -75,6 +77,7 @@ export default function ReportsSettingsView({
   onUpdateSettings,
   teachers = [],
   onAddTeacherState,
+  onUpdateTeacherState,
   onDeleteTeacherState,
   batches = [],
   students = [],
@@ -98,7 +101,7 @@ export default function ReportsSettingsView({
     records: {
       studentId: string;
       studentName: string;
-      status: "Present" | "Absent" | "Leave";
+      status: "Present" | "Absent" | "Late";
     }[];
   }
 
@@ -136,61 +139,78 @@ export default function ReportsSettingsView({
     }
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
-      const docsList: RootAttendanceDoc[] = snapshot.docs.map((docItem) => {
+      const normalizeStatus = (raw: any): "Present" | "Absent" | "Late" => {
+        const s = String(raw || "").trim().toLowerCase();
+        if (s === "absent" || s === "a") return "Absent";
+        if (s === "late" || s === "l" || s === "leave") return "Late";
+        return "Present";
+      };
+
+      const grouped = new Map<string, RootAttendanceDoc>();
+      snapshot.docs.forEach((docItem) => {
         const data = docItem.data();
-        
-        let recordsArray: { studentId: string; studentName: string; status: "Present" | "Absent" | "Leave" }[] = [];
-        if (Array.isArray(data.records)) {
-          recordsArray = data.records.map((r: any) => {
+        const date = String(data.date || "");
+        const batchId = String(data.batchId || "");
+        const batchName = String(data.batchName || batches.find((b) => b.id === batchId)?.name || "");
+        const groupKey = `${batchId}_${date}`;
+
+        if (!grouped.has(groupKey)) {
+          grouped.set(groupKey, {
+            id: docItem.id,
+            instituteId: String(data.instituteId || ""),
+            batchId,
+            batchName,
+            date,
+            records: []
+          });
+        }
+        const entry = grouped.get(groupKey)!;
+
+        // Flat 6-layer schema doc: { instituteId, batchId, studentId, date, status }
+        if (data.studentId && !data.records) {
+          const st = students.find((s) => s.id === data.studentId);
+          entry.records.push({
+            studentId: String(data.studentId),
+            studentName: st?.name || String(data.studentName || data.studentId),
+            status: normalizeStatus(data.status)
+          });
+        } else if (Array.isArray(data.records)) {
+          data.records.forEach((r: any) => {
             if (r && typeof r === "object") {
-              const rawStatus = r.status || "";
-              const isLeave = rawStatus === "Leave" || rawStatus === "L" || rawStatus.toLowerCase() === "leave";
-              return {
+              entry.records.push({
                 studentId: r.studentId || "",
                 studentName: r.studentName || "",
-                status: r.status === "Absent" ? "Absent" : (isLeave ? "Leave" : "Present")
-              };
+                status: normalizeStatus(r.status)
+              });
             }
-            return null;
-          }).filter(Boolean) as any;
+          });
         } else if (data.records && typeof data.records === "object") {
-          recordsArray = Object.entries(data.records).map(([key, val]: [string, any]) => {
+          Object.entries(data.records).forEach(([key, val]: [string, any]) => {
             if (val && typeof val === "object") {
-              const rawStatus = val.status || "";
-              const isLeave = rawStatus === "Leave" || rawStatus === "L" || rawStatus.toLowerCase() === "leave";
-              return {
+              entry.records.push({
                 studentId: val.studentId || key,
                 studentName: val.studentName || val.name || "",
-                status: val.status === "Absent" ? "Absent" : (isLeave ? "Leave" : "Present")
-              };
+                status: normalizeStatus(val.status)
+              });
             } else {
-              const rawVal = String(val || "");
-              const isLeave = rawVal === "Leave" || rawVal === "L" || rawVal.toLowerCase() === "leave";
-              return {
+              entry.records.push({
                 studentId: key,
                 studentName: "",
-                status: val === "Absent" ? "Absent" : (isLeave ? "Leave" : "Present")
-              };
+                status: normalizeStatus(val)
+              });
             }
           });
         }
-
-        return {
-          id: docItem.id,
-          instituteId: data.instituteId || "",
-          batchId: data.batchId || "",
-          batchName: data.batchName || "",
-          date: data.date || "",
-          records: recordsArray
-        };
       });
+
+      const docsList: RootAttendanceDoc[] = Array.from(grouped.values());
       // Sort by date descending
       docsList.sort((a, b) => b.date.localeCompare(a.date));
       setAttendanceDocs(docsList);
       setFetchingDocs(false);
     }, (err: any) => {
-      console.warn("Real-time reports listener notice:", err?.message);
-      setFetchError("");
+      console.error("Error with real-time reports listener:", err);
+      setFetchError("Failed to observe live changes: " + err.message);
       setFetchingDocs(false);
     });
 
@@ -230,15 +250,15 @@ export default function ReportsSettingsView({
 
     const headers = ["Student ID", "Student Name", "Status", "Date", "Batch Code"];
     const rows = (activeReportDoc.records || []).map((r) => [
-      r.studentId,
-      `"${String(r.studentName || "").replace(/"/g, '""')}"`,
-      r.status,
-      activeReportDoc.date,
-      `"${activeReportDoc.batchId}"`
+      safeCell(r.studentId),
+      safeCell(r.studentName || ""),
+      safeCell(r.status),
+      safeCell(activeReportDoc.date),
+      safeCell(activeReportDoc.batchId)
     ]);
 
     const csvContent = [
-      headers.join(","),
+      headers.map(safeCell).join(","),
       ...rows.map((row) => row.join(","))
     ].join("\n");
 
@@ -269,20 +289,24 @@ export default function ReportsSettingsView({
   const [zoom, setZoom] = useState(1);
   const [croppedAreaPixels, setCroppedAreaPixels] = useState<Area | null>(null);
 
-  // Teacher credentials state
+  // Teacher creation state (no plaintext password ever collected or stored)
   const [tName, setTName] = useState("");
   const [tEmail, setTEmail] = useState("");
-  const [tPassword, setTPassword] = useState("");
+  const [tAssignedBatches, setTAssignedBatches] = useState<string[]>([]);
   const [tLoading, setTLoading] = useState(false);
   const [tSuccess, setTSuccess] = useState("");
   const [tError, setTError] = useState("");
 
-  // Emergency teacher selection & inline password modifier state
+  // Teacher batch assignment editor state
   const [selectedTeacher, setSelectedTeacher] = useState<Teacher | null>(null);
-  const [newTeacherPassword, setNewTeacherPassword] = useState("");
-  const [passwordLoading, setPasswordLoading] = useState(false);
-  const [passwordSuccess, setPasswordSuccess] = useState("");
-  const [passwordError, setPasswordError] = useState("");
+  const [editAssignedBatches, setEditAssignedBatches] = useState<string[]>([]);
+  const [editTeacherLoading, setEditTeacherLoading] = useState(false);
+  const [editTeacherSuccess, setEditTeacherSuccess] = useState("");
+  const [editTeacherError, setEditTeacherError] = useState("");
+
+  // Password reset email status per teacher
+  const [resetEmailLoading, setResetEmailLoading] = useState<{ [id: string]: boolean }>({});
+  const [resetEmailStatus, setResetEmailStatus] = useState<{ [id: string]: { type: "success" | "error"; message: string } }>({});
 
   // Teacher deletion state
   const [teacherToDelete, setTeacherToDelete] = useState<Teacher | null>(null);
@@ -402,7 +426,7 @@ export default function ReportsSettingsView({
     const csvContent = csvRows
       .map((row) => {
         if (row.length === 0) return "";
-        return row.map((val) => `"${String(val).replace(/"/g, '""')}"`).join(",");
+        return row.map((val) => safeCell(val)).join(",");
       })
       .join("\n");
 
@@ -473,12 +497,23 @@ export default function ReportsSettingsView({
         }
       }
 
-      // Reset installments and attendance in users document so fees trend and attendance clear completely
-      const userDocRef = doc(db, "users", user.uid);
-      await updateDoc(userDocRef, {
-        installments: [],
-        attendance: []
-      });
+      // Clear fees collection records for this institute
+      try {
+        const feesQuery = query(collection(db, "fees"), where("instituteId", "==", user.uid));
+        const feesSnap = await getDocs(feesQuery);
+        if (!feesSnap.empty) {
+          const feeIds = feesSnap.docs.map((d) => d.id);
+          for (let i = 0; i < feeIds.length; i += 400) {
+            const feeBatch = writeBatch(db);
+            for (const fid of feeIds.slice(i, i + 400)) {
+              feeBatch.delete(doc(db, "fees", fid));
+            }
+            await feeBatch.commit();
+          }
+        }
+      } catch (feeErr) {
+        console.warn("Could not batch clear fees collection:", feeErr);
+      }
 
       // Clear attendance collection records for this institute
       try {
@@ -527,60 +562,113 @@ export default function ReportsSettingsView({
       onSubscriptionBlocked?.();
       return;
     }
+
+    const ownerUser = auth.currentUser;
+    if (!ownerUser) {
+      setTError("You must be signed in as the Institute Owner to create teacher accounts.");
+      return;
+    }
+
+    const cleanName = tName.trim();
+    const cleanEmail = tEmail.trim().toLowerCase();
+    if (cleanName.length < 2 || !cleanEmail) {
+      setTError("Please enter a valid teacher name and email address.");
+      return;
+    }
+
     setTLoading(true);
     setTError("");
     setTSuccess("");
 
-    if (tPassword.length < 6) {
-      setTError("Password must be at least 6 characters long.");
-      setTLoading(false);
-      return;
-    }
-    if (tPassword.length > 18) {
-      setTError("Password cannot exceed 18 characters.");
-      setTLoading(false);
-      return;
-    }
-
+    let createdSecondaryUser: import("firebase/auth").User | null = null;
     try {
-      const credential = await createUserWithEmailAndPassword(secondaryAuth, tEmail.trim(), tPassword);
-      const teacherUid = credential.user.uid;
+      // Generate a strong CSPRNG one-time password (never displayed, never stored in Firestore)
+      const randomBytes = new Uint8Array(24);
+      window.crypto.getRandomValues(randomBytes);
+      const tempPassword =
+        Array.from(randomBytes, (b) => b.toString(16).padStart(2, "0")).join("") + "!Aa1";
 
-      const docRef = doc(db, "teachers", teacherUid);
-      const timestamp = new Date().toISOString();
-      const currentAdminEmail = (auth.currentUser?.email || "").trim().toLowerCase();
-      const currentAdminUid = auth.currentUser?.uid || "";
-      const teacherPayload = {
-        name: tName.trim(),
-        email: tEmail.trim().toLowerCase(),
-        password: tPassword,
-        role: "TEACHER",
-        createdAt: timestamp,
-        createdByAdminEmail: currentAdminEmail,
-        createdByAdminUid: currentAdminUid,
-        instituteId: currentAdminUid
-      };
+      // Create the teacher Auth account on the Secondary app so the Institute Owner stays signed in
+      const userCred = await createUserWithEmailAndPassword(secondaryAuth, cleanEmail, tempPassword);
+      createdSecondaryUser = userCred.user;
+      const teacherUid = userCred.user.uid;
+      const createdAtIso = new Date().toISOString();
 
-      await setDoc(docRef, teacherPayload);
-
-      onAddTeacherState({
-        id: teacherUid,
-        ...teacherPayload
+      // Layer 3: teachers/{teacherUid} — Doc ID MUST be Auth UID, NEVER store password
+      await setDoc(doc(db, "teachers", teacherUid), {
+        instituteId: ownerUser.uid,
+        name: cleanName,
+        email: cleanEmail,
+        assignedBatches: Array.isArray(tAssignedBatches) ? tAssignedBatches : [],
+        createdAt: createdAtIso,
       });
 
-      setTSuccess(`Teacher account for "${tName}" successfully created!`);
+      const createdTeacher: Teacher = {
+        id: teacherUid,
+        instituteId: ownerUser.uid,
+        name: cleanName,
+        email: cleanEmail,
+        assignedBatches: Array.isArray(tAssignedBatches) ? tAssignedBatches : [],
+        createdAt: createdAtIso,
+        role: "teacher",
+      };
+      onAddTeacherState(createdTeacher);
+
+      // Dispatch Firebase Auth password reset email so the teacher sets their own password securely
+      let resetNote = "";
+      try {
+        await sendPasswordResetEmail(secondaryAuth, cleanEmail);
+        resetNote = " A password setup link has been sent to their email.";
+      } catch (resetErr: any) {
+        resetNote = ` (Could not auto-send reset email: ${resetErr.message}. Use 'Send Reset Link' button.)`;
+      }
+
+      setTSuccess(`Teacher "${cleanName}" created with Auth UID (${teacherUid}).${resetNote}`);
       setTName("");
       setTEmail("");
-      setTPassword("");
+      setTAssignedBatches([]);
     } catch (err: any) {
+      // Roll back orphaned Auth user if Firestore write failed after account creation
+      if (createdSecondaryUser) {
+        await createdSecondaryUser.delete().catch(() => {});
+      }
       console.error("Failed to register teacher sub-account:", err);
-      if (err.code === "auth/email-already-in-use") {
-        setTError("This email address is already registered in the system.");
+      if (err?.code === "auth/email-already-in-use") {
+        setTError("An account with this email already exists in Firebase Auth.");
+      } else if (err?.code === "auth/invalid-email") {
+        setTError("Please enter a valid email address.");
       } else {
         setTError(err.message || "An unexpected error occurred during teacher registration.");
       }
     } finally {
+      // Always sign out the Secondary auth instance so no teacher session lingers
+      await signOut(secondaryAuth).catch(() => {});
       setTLoading(false);
+    }
+  };
+
+  const handleSendResetEmail = async (teacher: Teacher) => {
+    setResetEmailLoading((prev) => ({ ...prev, [teacher.id]: true }));
+    try {
+      await sendPasswordResetEmail(auth, teacher.email);
+      setResetEmailStatus((prev) => ({
+        ...prev,
+        [teacher.id]: { type: "success", message: `Reset link sent to ${teacher.email}` },
+      }));
+      setTimeout(() => {
+        setResetEmailStatus((prev) => {
+          const next = { ...prev };
+          delete next[teacher.id];
+          return next;
+        });
+      }, 5000);
+    } catch (err: any) {
+      setResetEmailStatus((prev) => ({
+        ...prev,
+        [teacher.id]: { type: "error", message: err.message || "Failed to send reset link" },
+      }));
+    } finally {
+      setResetEmailLoading((prev) => ({ ...prev, [teacher.id]: false }));
     }
   };
 
@@ -607,7 +695,7 @@ export default function ReportsSettingsView({
     const csvContent = csvRows
       .map((row) => {
         if (row.length === 0) return "";
-        return row.map((val) => `"${String(val ?? "").replace(/"/g, '""')}"`).join(",");
+        return row.map((val) => safeCell(val)).join(",");
       })
       .join("\n");
 
@@ -643,7 +731,7 @@ export default function ReportsSettingsView({
             const batchName = docItem.batchName || batchMap.get(docItem.batchId)?.name || "Unassigned";
             (docItem.records || []).forEach((rec) => {
               const student = studentMap.get(rec.studentId);
-              const studentName = rec.studentName || student?.name || "Student " + rec.studentId;
+              const studentName = student?.name || rec.studentName || "Student " + rec.studentId;
               const studentClass = student?.class || student?.grade || "-";
               const parentName = student?.parentName || "-";
               const parentMobile = student?.parentMobile || "-";
@@ -739,7 +827,7 @@ export default function ReportsSettingsView({
                   studentBatch,
                   student.parentMobile || "N/A",
                   student.parentName || "N/A",
-                  student.feesPlan || "quarterly",
+                  student.paymentTerms || student.feesPlan || "quarterly",
                   `Installment ${inst.installmentNumber}`,
                   inst.dueDate || "-",
                   inst.amount || 0,
@@ -750,7 +838,7 @@ export default function ReportsSettingsView({
                 ]);
               });
             } else {
-              const feeAmt = student.totalFees || student.feesAmount || 0;
+              const feeAmt = Number(student.totalFee ?? student.totalFees ?? student.feesAmount ?? 0) || 0;
               rows.push([
                 student.id,
                 student.name,
@@ -1013,9 +1101,9 @@ export default function ReportsSettingsView({
                   </span>
                 </div>
                 <div className="p-3 bg-white rounded-xl border border-slate-100">
-                  <span className="text-[10px] uppercase font-bold text-slate-400 block tracking-wider font-sans">Leave Count</span>
+                  <span className="text-[10px] uppercase font-bold text-slate-400 block tracking-wider font-sans">Late Count</span>
                   <span className="text-lg font-black text-amber-600 font-mono">
-                    {activeReportDoc.records.filter((r) => r.status === "Leave").length}
+                    {activeReportDoc.records.filter((r) => r.status === "Late").length}
                   </span>
                 </div>
                 <div className="p-3 bg-white rounded-xl border border-slate-100">
@@ -1065,21 +1153,23 @@ export default function ReportsSettingsView({
                     <tbody className="divide-y divide-slate-100 text-xs font-semibold text-slate-700">
                       {activeReportDoc?.records?.map((r) => {
                         const matchingStudent = students.find((s) => s.id === r.studentId);
+                        const displayStudentName = matchingStudent?.name || r.studentName || r.studentId;
                         const mobile = matchingStudent?.parentMobile || matchingStudent?.alternateMobile || "";
                         const cleanNumber = mobile.replace(/[^0-9]/g, "");
                         const formattedPhone = cleanNumber.length === 10 ? `91${cleanNumber}` : cleanNumber;
-                        const msg = `Respected Parent, your child ${r.studentName} was marked ABSENT for batch ${activeReportDoc?.batchName || 'classes'} on ${selectedDate}. Kindly reply with the reason for absence.`;
+                        const liveBatchName = batches.find((b) => b.id === activeReportDoc?.batchId)?.name || activeReportDoc?.batchName || 'classes';
+                        const msg = `Respected Parent, your child ${displayStudentName} was marked ABSENT for batch ${liveBatchName} on ${selectedDate}. Kindly reply with the reason for absence.`;
                         const waLink = `https://wa.me/${formattedPhone}?text=${encodeURIComponent(msg)}`;
 
                         return (
                           <tr key={r.studentId} className="hover:bg-slate-50/50 transition-colors">
                             <td className="py-3 px-5 font-mono text-slate-450">{r.studentId}</td>
-                            <td className="py-3 px-5 font-extrabold text-slate-800">{r.studentName}</td>
+                            <td className="py-3 px-5 font-extrabold text-slate-800">{displayStudentName}</td>
                             <td className="py-3 px-5 text-center">
                               <span className={`px-3 py-1 rounded-full text-[10px] font-extrabold uppercase ${
                                 r.status === "Present"
                                   ? "bg-emerald-50 text-emerald-700 border border-emerald-100"
-                                  : r.status === "Leave"
+                                  : r.status === "Late"
                                   ? "bg-amber-50 text-amber-700 border border-amber-100"
                                   : "bg-rose-50 text-rose-700 border border-rose-100"
                               }`}>
@@ -1546,21 +1636,47 @@ export default function ReportsSettingsView({
                   </div>
 
                   <div>
-                    <label className="block text-xs font-bold text-slate-450 uppercase mb-1.5">Portal Password</label>
-                    <input 
-                      type="password" 
-                      required
-                      minLength={6}
-                      maxLength={18}
-                      placeholder="•••••••• (6-18 chars)"
-                      value={tPassword}
-                      onChange={(e) => setTPassword(e.target.value.slice(0, 18))}
-                      className="w-full px-4 py-2 bg-white border border-slate-200 rounded-xl text-sm font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                    />
-                    <div className="flex justify-between items-center text-[10px] text-slate-400 mt-1">
-                      <span className="italic">*Min 6 to Max 18 characters. Sub-account log-in for App 3.</span>
-                      {tPassword.length > 0 && <span className="font-mono font-bold text-slate-500">{tPassword.length}/18</span>}
-                    </div>
+                    <label className="block text-xs font-bold text-slate-450 uppercase mb-1.5">Assign Batches</label>
+                    {batches.length === 0 ? (
+                      <p className="text-[11px] text-slate-400 italic">No batches created yet. You can assign batches later.</p>
+                    ) : (
+                      <div className="flex flex-wrap gap-2 bg-white border border-slate-200 rounded-xl p-2.5 max-h-28 overflow-y-auto">
+                        {batches.map((b) => {
+                          const checked = tAssignedBatches.includes(b.id);
+                          return (
+                            <label
+                              key={b.id}
+                              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer border transition-all ${
+                                checked
+                                  ? "bg-emerald-50 border-emerald-300 text-emerald-800"
+                                  : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-slate-100"
+                              }`}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={(e) => {
+                                  if (e.target.checked) {
+                                    setTAssignedBatches((prev) => [...prev, b.id]);
+                                  } else {
+                                    setTAssignedBatches((prev) => prev.filter((id) => id !== b.id));
+                                  }
+                                }}
+                                className="accent-emerald-600"
+                              />
+                              <span>{b.name}</span>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="p-3 bg-emerald-50/60 border border-emerald-100 rounded-xl text-[11px] text-emerald-900 space-y-1">
+                    <p className="font-bold">Secure Auth Provisioning</p>
+                    <p className="text-emerald-800/80">
+                      Accounts are created directly in Firebase Auth via a secondary session so you remain signed in. No passwords are ever stored in Firestore; teachers receive a reset link to set their own password.
+                    </p>
                   </div>
 
                   <button 
@@ -1602,8 +1718,7 @@ export default function ReportsSettingsView({
                         <tr className="bg-slate-50 border-b border-slate-100 text-[10px] font-bold text-slate-450 uppercase tracking-wider">
                           <th className="py-3 px-4">Name</th>
                           <th className="py-3 px-4">Email</th>
-                          <th className="py-3 px-3 text-center">Role</th>
-                          <th className="py-3 px-3 font-mono text-center">Registered On</th>
+                          <th className="py-3 px-3 text-center">Assigned Batches</th>
                           <th className="py-3 px-4 text-right">Actions</th>
                         </tr>
                       </thead>
@@ -1613,36 +1728,56 @@ export default function ReportsSettingsView({
                             <td className="py-3.5 px-4 font-bold text-slate-800">{teacher.name}</td>
                             <td className="py-3.5 px-4 font-mono text-slate-500">{teacher.email}</td>
                             <td className="py-3.5 px-3 text-center">
-                              <span className="bg-emerald-50 text-emerald-700 border border-emerald-100 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase">
-                                {teacher.role}
-                              </span>
+                              {(teacher.assignedBatches || []).length === 0 ? (
+                                <span className="text-[10px] text-slate-400 italic">None</span>
+                              ) : (
+                                <div className="flex flex-wrap justify-center gap-1">
+                                  {(teacher.assignedBatches || []).map((bid) => (
+                                    <span key={bid} className="bg-emerald-50 text-emerald-700 border border-emerald-100 rounded-full px-2 py-0.5 text-[10px] font-bold">
+                                      {batches.find((b) => b.id === bid)?.name || bid}
+                                    </span>
+                                  ))}
+                                </div>
+                              )}
                             </td>
-                            <td className="py-3.5 px-3 text-slate-400 font-mono text-center">
-                              {teacher.createdAt ? new Date(teacher.createdAt).toLocaleDateString() : "—"}
-                            </td>
-                            <td className="py-3.5 px-4 text-right flex items-center justify-end gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSelectedTeacher(teacher);
-                                  setNewTeacherPassword("");
-                                  setPasswordSuccess("");
-                                  setPasswordError("");
-                                }}
-                                className="bg-indigo-50 text-indigo-700 border border-indigo-100 hover:bg-indigo-100 font-bold px-2.5 py-1.5 rounded-lg text-[10px] uppercase tracking-wider transition-all cursor-pointer"
-                              >
-                                Edit Password
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setTeacherToDelete(teacher);
-                                  setDeleteTeacherError("");
-                                }}
-                                className="bg-rose-50 text-rose-700 border border-rose-100 hover:bg-rose-100 font-bold px-2 py-1.5 rounded-lg text-[10px] uppercase tracking-wider transition-all cursor-pointer flex items-center gap-1"
-                              >
-                                <Trash2 className="w-3 h-3" /> Delete
-                              </button>
+                            <td className="py-3.5 px-4 text-right">
+                              <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedTeacher(teacher);
+                                    setEditAssignedBatches(Array.isArray(teacher.assignedBatches) ? [...teacher.assignedBatches] : []);
+                                    setEditTeacherSuccess("");
+                                    setEditTeacherError("");
+                                  }}
+                                  className="bg-emerald-50 text-emerald-700 border border-emerald-100 hover:bg-emerald-100 font-bold px-2.5 py-1.5 rounded-lg text-[10px] uppercase tracking-wider transition-all cursor-pointer"
+                                >
+                                  Edit Batches
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={resetEmailLoading[teacher.id]}
+                                  onClick={() => handleSendResetEmail(teacher)}
+                                  className="bg-indigo-50 text-indigo-700 border border-indigo-100 hover:bg-indigo-100 font-bold px-2.5 py-1.5 rounded-lg text-[10px] uppercase tracking-wider transition-all cursor-pointer disabled:opacity-50"
+                                >
+                                  {resetEmailLoading[teacher.id] ? "Sending..." : "Send Reset Link"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setTeacherToDelete(teacher);
+                                    setDeleteTeacherError("");
+                                  }}
+                                  className="bg-rose-50 text-rose-700 border border-rose-100 hover:bg-rose-100 font-bold px-2 py-1.5 rounded-lg text-[10px] uppercase tracking-wider transition-all cursor-pointer flex items-center gap-1"
+                                >
+                                  <Trash2 className="w-3 h-3" /> Delete
+                                </button>
+                              </div>
+                              {resetEmailStatus[teacher.id] && (
+                                <p className={`text-[10px] mt-1 font-semibold ${resetEmailStatus[teacher.id].type === "success" ? "text-emerald-600" : "text-rose-600"}`}>
+                                  {resetEmailStatus[teacher.id].message}
+                                </p>
+                              )}
                             </td>
                           </tr>
                         ))}
@@ -1657,17 +1792,17 @@ export default function ReportsSettingsView({
         </div>
       )}
 
-      {/* Edit Profile / Change Password Modal */}
+      {/* Edit Teacher Assigned Batches Modal (no password editing) */}
       {selectedTeacher && (
         <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-          <div className="bg-white rounded-3xl max-w-md w-full p-6 border border-slate-100 shadow-2xl relative animate-fade-in space-y-6">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 border border-slate-100 shadow-2xl relative animate-fade-in space-y-5">
             <div className="flex justify-between items-center pb-4 border-b">
               <div>
                 <h3 className="font-display font-bold text-lg text-slate-800">
-                  Edit Profile & Password
+                  Manage Assigned Batches
                 </h3>
                 <p className="text-xs text-slate-450 font-mono mt-0.5">
-                  UID: {selectedTeacher.id}
+                  Auth UID: {selectedTeacher.id}
                 </p>
               </div>
               <button
@@ -1679,112 +1814,111 @@ export default function ReportsSettingsView({
               </button>
             </div>
 
-            {/* Read-only Teacher details summary header card */}
-            <div className="space-y-3 bg-slate-50 p-4 rounded-2xl border border-slate-100 text-xs">
+            <div className="space-y-2 bg-slate-50 p-4 rounded-2xl border border-slate-100 text-xs">
               <div className="flex justify-between items-center">
                 <span className="font-semibold text-slate-450 uppercase text-[10px]">Teacher Name:</span>
                 <span className="font-bold text-slate-800">{selectedTeacher.name}</span>
               </div>
               <div className="flex justify-between items-center">
-                <span className="font-semibold text-slate-450 uppercase text-[10px]">Email Address:</span>
+                <span className="font-semibold text-slate-450 uppercase text-[10px]">Email:</span>
                 <span className="font-medium text-slate-600 font-mono">{selectedTeacher.email}</span>
-              </div>
-              <div className="flex justify-between items-center">
-                <span className="font-semibold text-slate-450 uppercase text-[10px]">Role Security:</span>
-                <span className="bg-emerald-100 border border-emerald-250 text-emerald-800 font-bold px-2.5 py-0.5 rounded-full uppercase tracking-wider text-[9px]">
-                  {selectedTeacher.role}
-                </span>
               </div>
             </div>
 
-            {/* Editable credential properties */}
-            <div className="space-y-4">
-              <div>
-                <label className="block text-xs font-bold text-slate-600 uppercase mb-2">
-                  Change Password
-                </label>
-                <input
-                  type="text"
-                  maxLength={18}
-                  placeholder="Enter new portal password (6-18 chars)"
-                  value={newTeacherPassword}
-                  onChange={(e) => setNewTeacherPassword(e.target.value.slice(0, 18))}
-                  className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500 font-mono"
-                />
-                <div className="flex justify-between items-center text-[10px] text-slate-450 mt-1.5">
-                  <span className="italic">*Min 6 to Max 18 characters. Sub-accounts can sign in immediately with registered email.</span>
-                  {newTeacherPassword.length > 0 && <span className="font-mono font-bold text-slate-600">{newTeacherPassword.length}/18</span>}
-                </div>
-              </div>
-
-              {passwordSuccess && (
-                <div id="password-success-msg" className="p-3 bg-emerald-50 border-l-4 border-emerald-600 rounded-xl text-emerald-850 text-xs font-semibold leading-relaxed animate-fade-in">
-                  {passwordSuccess}
+            <div className="space-y-2">
+              <label className="block text-xs font-bold text-slate-600 uppercase">Assigned Batches</label>
+              {batches.length === 0 ? (
+                <p className="text-xs text-slate-400 italic">No batches available.</p>
+              ) : (
+                <div className="flex flex-wrap gap-2 max-h-48 overflow-y-auto p-3 bg-slate-50 rounded-xl border border-slate-200">
+                  {batches.map((b) => {
+                    const checked = editAssignedBatches.includes(b.id);
+                    return (
+                      <label
+                        key={b.id}
+                        className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer border transition-all ${
+                          checked
+                            ? "bg-emerald-50 border-emerald-300 text-emerald-800"
+                            : "bg-white border-slate-200 text-slate-600 hover:bg-slate-100"
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => {
+                            if (e.target.checked) {
+                              setEditAssignedBatches((prev) => [...prev, b.id]);
+                            } else {
+                              setEditAssignedBatches((prev) => prev.filter((id) => id !== b.id));
+                            }
+                          }}
+                          className="accent-emerald-600"
+                        />
+                        <span>{b.name}</span>
+                      </label>
+                    );
+                  })}
                 </div>
               )}
+            </div>
 
-              {passwordError && (
-                <div id="password-error-msg" className="p-3 bg-rose-50 border-l-4 border-rose-600 rounded-xl text-rose-850 text-xs font-semibold leading-relaxed animate-fade-in">
-                  {passwordError}
-                </div>
-              )}
-
-              <div className="flex gap-3 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setSelectedTeacher(null)}
-                  className="flex-1 bg-slate-100 hover:bg-slate-150 text-slate-700 font-bold py-2.5 rounded-xl text-xs uppercase tracking-wider transition-all text-center cursor-pointer border border-slate-150"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  disabled={passwordLoading}
-                  onClick={async () => {
-                    if (isSubscribed === false) {
-                      onSubscriptionBlocked?.();
-                      setSelectedTeacher(null);
-                      return;
-                    }
-                    const selectedTeacherDocId = selectedTeacher.id;
-                    if (!newTeacherPassword || newTeacherPassword.trim().length < 6) {
-                      setPasswordError("Password must be at least 6 characters long.");
-                      return;
-                    }
-                    if (newTeacherPassword.length > 18) {
-                      setPasswordError("Password cannot exceed 18 characters.");
-                      return;
-                    }
-                    setPasswordLoading(true);
-                    setPasswordError("");
-                    setPasswordSuccess("");
-                    try {
-                      const teacherDocRef = doc(db, "teachers", selectedTeacherDocId);
-                      await updateDoc(teacherDocRef, {
-                        password: newTeacherPassword,
-                        updatedAt: serverTimestamp()
-                      });
-                      
-                      setPasswordSuccess("Teacher authentication credentials updated successfully!");
-                      setNewTeacherPassword("");
-                    } catch (err: any) {
-                      console.error("Direct Firestore updates failed: ", err);
-                      setPasswordError(err.message || "Emergency credential sync encountered an error.");
-                    } finally {
-                      setPasswordLoading(false);
-                    }
-                  }}
-                  className="flex-1 bg-indigo-600 hover:bg-indigo-700 text-white font-bold py-2.5 rounded-xl text-xs uppercase tracking-wider transition-all text-center cursor-pointer flex justify-center items-center gap-1.5 disabled:opacity-55"
-                >
-                  {passwordLoading ? (
-                    <>
-                      <RefreshCw className="w-4 h-4 animate-spin" /> Saving...
-                    </>
-                  ) : (
-                    "Save/Update Password"
-                  )}
-                </button>
+            {editTeacherSuccess && (
+              <div className="p-3 bg-emerald-50 border-l-4 border-emerald-600 rounded-xl text-emerald-850 text-xs font-semibold">
+                {editTeacherSuccess}
               </div>
+            )}
+            {editTeacherError && (
+              <div className="p-3 bg-rose-50 border-l-4 border-rose-600 rounded-xl text-rose-850 text-xs font-semibold">
+                {editTeacherError}
+              </div>
+            )}
+
+            <div className="flex gap-3 pt-3 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => setSelectedTeacher(null)}
+                className="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold py-2.5 rounded-xl text-xs uppercase tracking-wider cursor-pointer"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                disabled={editTeacherLoading}
+                onClick={async () => {
+                  if (isSubscribed === false) {
+                    onSubscriptionBlocked?.();
+                    setSelectedTeacher(null);
+                    return;
+                  }
+                  setEditTeacherLoading(true);
+                  setEditTeacherError("");
+                  setEditTeacherSuccess("");
+                  try {
+                    if (!auth.currentUser) {
+                      throw new Error("You must be signed in as the Institute Owner to update assigned batches.");
+                    }
+                    const nextAssignedBatches = Array.isArray(editAssignedBatches) ? editAssignedBatches : [];
+                    await updateDoc(doc(db, "teachers", selectedTeacher.id), {
+                      assignedBatches: nextAssignedBatches,
+                    });
+                    const updatedTeacher: Teacher = {
+                      ...selectedTeacher,
+                      assignedBatches: nextAssignedBatches,
+                    };
+                    onUpdateTeacherState?.(updatedTeacher);
+                    setSelectedTeacher(updatedTeacher);
+                    setEditTeacherSuccess("Assigned batches updated successfully.");
+                  } catch (err: any) {
+                    console.error("Failed to update teacher assigned batches:", err);
+                    setEditTeacherError(err?.message || "Failed to update assigned batches.");
+                  } finally {
+                    setEditTeacherLoading(false);
+                  }
+                }}
+                className="flex-1 bg-emerald-600 hover:bg-emerald-700 text-white font-bold py-2.5 rounded-xl text-xs uppercase tracking-wider cursor-pointer disabled:opacity-55"
+              >
+                {editTeacherLoading ? "Saving..." : "Save Batches"}
+              </button>
             </div>
           </div>
         </div>
@@ -1847,12 +1981,14 @@ export default function ReportsSettingsView({
                     setIsDeletingTeacher(true);
                     setDeleteTeacherError("");
                     try {
-                      const teacherDocRef = doc(db, "teachers", teacherToDelete.id);
-                      await deleteDoc(teacherDocRef);
-                      
-                      // Notify parent to remove teacher from state
+                      const res = await authFetch(`/api/teachers/${teacherToDelete.id}`, {
+                        method: "DELETE",
+                      });
+                      const data = await res.json().catch(() => ({}));
+                      if (!res.ok) {
+                        throw new Error(data.error || "Failed to delete teacher account.");
+                      }
                       onDeleteTeacherState?.(teacherToDelete.id);
-                      
                       setTeacherToDelete(null);
                     } catch (err: any) {
                       console.error("Failed to delete teacher sub-account:", err);

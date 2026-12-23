@@ -3,13 +3,42 @@ export interface InstituteSettings {
   logo: string;
   address: string;
   contact: string;
+  phone?: string;
 }
 
+/**
+ * Layer 1: institutes/{ownerUid}
+ * Document ID = owner's Firebase Auth UID.
+ * Never store whatsappConfig or accessToken here.
+ */
+export interface InstituteDoc {
+  instituteId: string;
+  name: string;
+  phone: string;
+  createdAt?: any;
+  updatedAt?: any;
+  billingModel?: string;
+  isSmsEnabled?: boolean;
+  isSubscribed?: boolean;
+  isWhatsAppEnabled?: boolean;
+  smsSent?: number;
+  whatsappSent?: number;
+}
+
+/**
+ * Layer 4: students/{studentId}
+ */
 export interface Student {
   id: string;
+  docId?: string;
+  instituteId?: string;
+  batchId: string | null;
+  serialNo?: number | string;
   name: string;
-  parentName: string;
   parentMobile: string;
+  status: "active" | "inactive" | "ACTIVE" | "ARCHIVED" | "READY_TO_TRANSFER";
+  // Optional UI fields
+  parentName: string;
   alternateMobile: string;
   grade: string;
   schoolName: string;
@@ -20,14 +49,14 @@ export interface Student {
   admissionDate: string;
   feesAmount: number;
   feesPlan: "quarterly" | "half-yearly";
-  batchId: string | null;
-  status: "active" | "inactive" | "ACTIVE" | "ARCHIVED" | "READY_TO_TRANSFER";
   gradeLevel?: string;
   totalFees?: number;
-  password?: string;
-  createdAt?: any; // To support Firestore Timestamp or string
-  instituteId?: string;
-  institute_id?: string;
+  totalFee?: number;
+  paymentTerms?: "quarterly" | "half-yearly" | string;
+  paidAmount?: number;
+  pendingFee?: number;
+  createdAt?: any;
+  updatedAt?: any;
   deleted_status?: number;
   class?: string;
   classLevel?: string;
@@ -40,12 +69,19 @@ export interface TransferLog {
   to_institute_id: string | null;
   transfer_pin: string;
   log_status: "PENDING" | "ACCEPTED" | "CANCELLED";
-  created_at: any; // Firestore timestamp or string
+  created_at: any;
 }
 
+/**
+ * Layer 2: batches/{batchId}
+ */
 export interface Batch {
   id: string;
+  instituteId?: string;
   name: string;
+  timings?: string;
+  createdAt?: any;
+  // Optional UI fields
   startTime: string;
   endTime: string;
   capacity: number;
@@ -57,29 +93,53 @@ export interface Batch {
   classLevel?: string;
 }
 
+/**
+ * Layer 3: teachers/{teacherUid}
+ * Document ID = teacher's Firebase Auth UID.
+ * Never store a password field in Firestore.
+ */
 export interface Teacher {
-  id: string; // teacher's UID
+  id: string; // teacher's Firebase Auth UID
+  instituteId: string;
   name: string;
   email: string;
-  role: "teacher" | "TEACHER" | string;
-  createdAt: string;
+  assignedBatches: string[];
+  role?: "teacher" | "TEACHER" | string;
+  createdAt?: string;
   createdByAdminEmail?: string;
   createdByAdminUid?: string;
-  instituteId?: string;
-  password?: string;
 }
+
+/**
+ * Layer 5: attendance/{recordId}
+ * Status strictly 'Present' | 'Absent' | 'Late'
+ */
+export type AttendanceStatus = "Present" | "Absent" | "Late";
 
 export interface AttendanceRecord {
+  id?: string;
+  instituteId?: string;
+  batchId?: string;
   date: string;
   studentId: string;
-  status: "Present" | "Absent" | "Leave";
+  status: AttendanceStatus;
 }
 
+/**
+ * Layer 6: fees/{feeId}
+ * amount must be > 0
+ */
 export interface FeeInstallment {
   id: string;
+  instituteId?: string;
   studentId: string;
+  studentName?: string;
+  totalFee?: number;
+  paymentTerms?: string;
   installmentNumber: number;
   amount: number;
+  dueAmount?: number;
+  pendingAmount?: number;
   dueDate: string;
   status: "Paid" | "Partially Paid" | "Unpaid";
   paidAmount: number;

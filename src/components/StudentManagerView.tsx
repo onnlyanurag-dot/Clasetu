@@ -21,12 +21,14 @@ import {
   RefreshCw,
   ChevronDown,
   Send,
-  Check
+  Check,
+  Maximize2
 } from "lucide-react";
+import QRCode from "qrcode";
 import { Student, Batch, FeeInstallment, AttendanceRecord } from "../types";
 import TimeInput from "./TimeInput";
-import { formatGrade } from "../utils";
-import { writeBatch, doc, collection, addDoc, serverTimestamp, query, where, getDocs, updateDoc, getDoc } from "firebase/firestore";
+import { authFetch, formatGrade, safeCell } from "../utils";
+import { writeBatch, doc } from "firebase/firestore";
 import { auth, db } from "../firebase";
 
 interface StudentManagerViewProps {
@@ -135,6 +137,9 @@ export default function StudentManagerView({
   const [isAddOpen, setIsAddOpen] = useState(false);
   const [isEditId, setIsEditId] = useState<string | null>(null);
   const [isViewId, setIsViewId] = useState<string | null>(null);
+  const [studentQrDataUrl, setStudentQrDataUrl] = useState<string>("");
+  const [isQrModalOpen, setIsQrModalOpen] = useState<boolean>(false);
+  const [qrDownloading, setQrDownloading] = useState<boolean>(false);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
 
   // Form states for Add/Edit
@@ -155,6 +160,8 @@ export default function StudentManagerView({
   const [formFeesPlan, setFormFeesPlan] = useState<"quarterly" | "half-yearly">("quarterly");
   const [formBatchId, setFormBatchId] = useState("");
   const [formStatus, setFormStatus] = useState<"active" | "inactive">("active");
+  const [editError, setEditError] = useState("");
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
 
   // Payment capture inside view profile modal
   const [paymentAmount, setPaymentAmount] = useState("");
@@ -192,7 +199,7 @@ export default function StudentManagerView({
 
   // Background scroll lock effect when any dialog modal or profile view is active
   React.useEffect(() => {
-    const isModalActive = !!isViewId || !!deleteConfirmId || !!isAddOpen || !!isEditId || !!isBulkOpen || isFilterClassDropdownOpen || isFilterBatchDropdownOpen;
+    const isModalActive = !!isViewId || !!deleteConfirmId || !!isAddOpen || !!isEditId || !!isBulkOpen || isFilterClassDropdownOpen || isFilterBatchDropdownOpen || isQrModalOpen;
     if (isModalActive) {
       document.body.style.overflow = "hidden";
     } else {
@@ -201,7 +208,7 @@ export default function StudentManagerView({
     return () => {
       document.body.style.overflow = "";
     };
-  }, [isViewId, deleteConfirmId, isAddOpen, isEditId, isBulkOpen, isFilterClassDropdownOpen, isFilterBatchDropdownOpen]);
+  }, [isViewId, deleteConfirmId, isAddOpen, isEditId, isBulkOpen, isFilterClassDropdownOpen, isFilterBatchDropdownOpen, isQrModalOpen]);
 
   // Available standard classes in coaching institute
   const availableClasses = [
@@ -249,7 +256,8 @@ export default function StudentManagerView({
 
   const handleFetchTransferPreview = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!transferCode) {
+    const cleanedCode = transferCode.trim();
+    if (!cleanedCode) {
       setTransferPreviewError("Please enter the Student Unique Code.");
       return;
     }
@@ -257,66 +265,25 @@ export default function StudentManagerView({
     setTransferPreviewError("");
     setTransferPreviewStudent(null);
     try {
-      // 1. Try to fetch from Firestore first using the authorized client SDK
-      const studentDocRef = doc(db, "students", transferCode);
-      const studentDocSnap = await getDoc(studentDocRef);
-      
-      let studentData: any = null;
-      if (studentDocSnap.exists()) {
-        const firestoreData = studentDocSnap.data();
-        
-        // CASE A: Check if the student is already soft-deleted (deleted_status == 1)
-        if (firestoreData.deleted_status === 1) {
-          studentData = {
-            id: transferCode,
-            name: firestoreData.name || "",
-            parentName: firestoreData.parentName || "",
-            parentMobile: firestoreData.parentMobile || "",
-            alternateMobile: firestoreData.alternateMobile || "",
-            grade: firestoreData.grade || firestoreData.gradeLevel || "Grade 10",
-            gradeLevel: firestoreData.gradeLevel || firestoreData.grade || "Grade 10",
-            schoolName: firestoreData.schoolName || "",
-            schoolTiming: firestoreData.schoolTiming || "",
-            preferredTuitionTiming: firestoreData.preferredTuitionTiming || "",
-            reasonForPreferredTiming: firestoreData.reasonForPreferredTiming || "",
-            subjects: firestoreData.subjects || [],
-            admissionDate: firestoreData.admissionDate || "",
-            feesAmount: Number(firestoreData.feesAmount || firestoreData.totalFees || 16000),
-            feesPlan: firestoreData.feesPlan || "quarterly",
-            status: firestoreData.status || "active",
-            instituteId: firestoreData.instituteId || firestoreData.institute_id || "",
-            deleted_status: 1,
-            isNoPinTransfer: true // helper flag to indicate PIN is bypassed
-          };
-        } else {
-          // CASE B: Standard active student transfer - No PIN required, we will create a transfer request!
-          studentData = {
-            id: transferCode,
-            name: firestoreData.name || "",
-            parentName: firestoreData.parentName || "",
-            parentMobile: firestoreData.parentMobile || "",
-            alternateMobile: firestoreData.alternateMobile || "",
-            grade: firestoreData.grade || firestoreData.gradeLevel || "Grade 10",
-            gradeLevel: firestoreData.gradeLevel || firestoreData.grade || "Grade 10",
-            schoolName: firestoreData.schoolName || "",
-            schoolTiming: firestoreData.schoolTiming || "",
-            preferredTuitionTiming: firestoreData.preferredTuitionTiming || "",
-            reasonForPreferredTiming: firestoreData.reasonForPreferredTiming || "",
-            subjects: firestoreData.subjects || [],
-            admissionDate: firestoreData.admissionDate || "",
-            feesAmount: Number(firestoreData.feesAmount || firestoreData.totalFees || 16000),
-            feesPlan: firestoreData.feesPlan || "quarterly",
-            status: firestoreData.status || "active",
-            instituteId: firestoreData.instituteId || firestoreData.institute_id || "",
-            deleted_status: firestoreData.deleted_status || 0,
-            isRequestTransfer: true // helper flag to indicate it needs a Transfer Request
-          };
-        }
-      } else {
-        throw new Error("No student record found for the provided Unique Student Code.");
+      const res = await authFetch("/api/transfers/lookup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ studentCode: cleanedCode })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.student) {
+        throw new Error(data.error || "No student record found for the provided Unique Student Code.");
       }
 
-      setTransferPreviewStudent(studentData);
+      setTransferPreviewStudent({
+        id: data.student.id,
+        serialNo: data.student.serialNo || data.student.id,
+        name: data.student.name || "",
+        grade: data.student.grade || "",
+        currentInstituteName: data.student.currentInstituteName || "Registered Institute",
+        isOwnedByCurrentInstitute: Boolean(data.student.isOwnedByCurrentInstitute),
+        isRequestTransfer: true
+      });
     } catch (err: any) {
       console.error("Error fetching transfer preview:", err);
       setTransferPreviewError(err.message || "An error occurred. Please verify the code.");
@@ -331,78 +298,37 @@ export default function StudentManagerView({
       return;
     }
     if (!transferPreviewStudent || !auth.currentUser) return;
+    if (transferPreviewStudent.isOwnedByCurrentInstitute) {
+      setTransferPreviewError("This student is already enrolled in your institute.");
+      return;
+    }
     setTransferPreviewLoading(true);
     setTransferPreviewError("");
     try {
-      const newInstId = auth.currentUser.uid;
-
-      if (transferPreviewStudent.isNoPinTransfer) {
-        if (!consentChecked) {
-          throw new Error("Please confirm the parent presence and consent by checking the checkbox.");
-        }
-
-        // Direct write authorization execution for Case A
-        const studentRef = doc(db, "students", transferPreviewStudent.id);
-        await updateDoc(studentRef, {
-          instituteId: newInstId,
-          institute_id: newInstId,
-          deleted_status: 0,
-          status: "ACTIVE"
-        });
-
-        // Add a document inside the transfer_requests collection
-        await addDoc(collection(db, "transfer_requests"), {
-          student_code: transferPreviewStudent.id,
-          student_name: transferPreviewStudent.name,
-          student_phone: transferPreviewStudent.parentMobile || "",
-          from_institute_id: transferPreviewStudent.instituteId || "",
-          to_institute_id: newInstId,
-          request_status: "APPROVED",
-          created_at: serverTimestamp()
-        });
-
-        // Refresh list of students
-        if (onRefreshStudents) {
-          await onRefreshStudents();
-        }
-
-        setTransferSubmitSuccess(`Transfer confirmed successfully! ${transferPreviewStudent.name} is now registered in your institute database.`);
-        setTransferPreviewStudent(null);
-        setTransferCode("");
-        setConsentChecked(false);
-        
-        // Auto-close after a delay
-        setTimeout(() => {
-          setIsTransferModalOpen(false);
-          setTransferSubmitSuccess("");
-        }, 3000);
-
-      } else if (transferPreviewStudent.isRequestTransfer) {
-        // CASE B: Submit a PENDING Transfer Request instead of immediate transfer!
-        await addDoc(collection(db, "transfer_requests"), {
-          student_code: transferPreviewStudent.id,
-          student_name: transferPreviewStudent.name,
-          student_phone: transferPreviewStudent.parentMobile || "",
-          from_institute_id: transferPreviewStudent.instituteId || "",
-          to_institute_id: newInstId,
-          request_status: "PENDING",
-          created_at: serverTimestamp()
-        });
-
-        setTransferSubmitSuccess(`Transfer request has been submitted successfully! Once approved by the current institute from their dashboard, this student profile will be transferred to your database.`);
-        setTransferPreviewStudent(null);
-        setTransferCode("");
-        setConsentChecked(false);
-        
-        // Auto-close after a delay
-        setTimeout(() => {
-          setIsTransferModalOpen(false);
-          setTransferSubmitSuccess("");
-        }, 4000);
+      const res = await authFetch("/api/transfers/request", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ studentCode: transferPreviewStudent.id })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to submit transfer request.");
       }
+
+      setTransferSubmitSuccess(
+        "Transfer request submitted successfully! Once approved by the student's current institute from their dashboard, the student will be transferred to your roster."
+      );
+      setTransferPreviewStudent(null);
+      setTransferCode("");
+      setConsentChecked(false);
+
+      setTimeout(() => {
+        setIsTransferModalOpen(false);
+        setTransferSubmitSuccess("");
+      }, 4000);
     } catch (err: any) {
-      console.error("Error accepting transfer:", err);
-      setTransferPreviewError(err.message || "Failed to finalize student transfer. Please try again.");
+      console.error("Error submitting transfer request:", err);
+      setTransferPreviewError(err.message || "Failed to submit student transfer request. Please try again.");
     } finally {
       setTransferPreviewLoading(false);
     }
@@ -444,10 +370,11 @@ export default function StudentManagerView({
     setFormReason(student.reasonForPreferredTiming);
     setFormSubjects(student.subjects);
     setFormAdmissionDate(student.admissionDate);
-    setFormFeesAmount(student.feesAmount);
-    setFormFeesPlan(student.feesPlan);
+    setFormFeesAmount(Number(student.totalFee ?? student.totalFees ?? student.feesAmount ?? 0) || 0);
+    setFormFeesPlan((student.paymentTerms ?? student.feesPlan) === "half-yearly" ? "half-yearly" : "quarterly");
     setFormBatchId(student.batchId || "");
     setFormStatus(student.status);
+    setEditError("");
     setIsEditId(student.id);
   };
 
@@ -468,12 +395,14 @@ export default function StudentManagerView({
       alternateMobile: formAlternateMobile || "",
       schoolName: formSchoolName || "",
       totalFees: Number(formFeesAmount) || 0,
+      totalFee: Number(formFeesAmount) || 0,
       batchId: formBatchId === "unassigned" ? "" : formBatchId,
       status: "active" as const,
       // Legacy compatibility keys to prevent display issues
       grade: formGrade || "",
       feesAmount: Number(formFeesAmount) || 0,
       feesPlan: formFeesPlan,
+      paymentTerms: formFeesPlan,
       admissionDate: formAdmissionDate,
       schoolTiming: "",
       preferredTuitionTiming: "",
@@ -503,7 +432,9 @@ export default function StudentManagerView({
       schoolName: formSchoolName,
       feesAmount: Number(formFeesAmount) || 0,
       totalFees: Number(formFeesAmount) || 0,
+      totalFee: Number(formFeesAmount) || 0,
       feesPlan: formFeesPlan,
+      paymentTerms: formFeesPlan,
       batchId: formBatchId === "unassigned" || !formBatchId ? "" : formBatchId,
       status: formStatus,
       admissionDate: formAdmissionDate,
@@ -512,8 +443,17 @@ export default function StudentManagerView({
       reasonForPreferredTiming: "",
       subjects: []
     };
-    await onUpdateStudent(isEditId, payload);
-    setIsEditId(null);
+    setEditError("");
+    setIsSavingEdit(true);
+    try {
+      await onUpdateStudent(isEditId, payload);
+      setIsEditId(null);
+    } catch (err: any) {
+      console.error("[StudentEditModal] Failed to save student changes:", err);
+      setEditError(err?.message || "Failed to save student changes. Check console for details.");
+    } finally {
+      setIsSavingEdit(false);
+    }
   };
 
   const handleToggleSubject = (subject: string) => {
@@ -562,8 +502,8 @@ export default function StudentManagerView({
         ];
     
     const csvContent = [
-      headers.join(","),
-      ...rows.map(row => row.map(val => `"${String(val).replace(/"/g, '""')}"`).join(","))
+      headers.map(safeCell).join(","),
+      ...rows.map(row => row.map(val => safeCell(val)).join(","))
     ].join("\n");
     
     const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
@@ -720,6 +660,7 @@ export default function StudentManagerView({
 
           const studentPayload: Student = {
             id: studentId,
+            serialNo: studentId,
             name: row.studentName,
             gradeLevel: finalizedGradeString,
             grade: finalizedGradeString, // mapped for legacy/grid rendering support
@@ -729,7 +670,6 @@ export default function StudentManagerView({
             schoolName: row.schoolName,
             totalFees: row.totalFees, // explicit requested mapping
             feesAmount: row.totalFees, // mapped to feesAmount for legacy/fee record details
-            password: row.parentMobile || "password123", // used as contact login or password
             batchId: selectedImportBatchId,
             instituteId: instituteId,
             status: "active" as const,
@@ -791,12 +731,143 @@ export default function StudentManagerView({
   });
 
   const activeViewStudent = students.find((s) => s.id === isViewId);
-  const activeViewInstallments = activeViewStudent 
-    ? installments.filter((i) => i.studentId === activeViewStudent.id).sort((a, b) => a.installmentNumber - b.installmentNumber)
+  const activeViewIdSet = new Set(
+    activeViewStudent
+      ? [
+          activeViewStudent.id,
+          activeViewStudent.docId || "",
+          activeViewStudent.serialNo !== undefined && activeViewStudent.serialNo !== null
+            ? String(activeViewStudent.serialNo)
+            : ""
+        ].filter(Boolean)
+      : []
+  );
+  const activeViewInstallments = activeViewStudent
+    ? installments
+        .filter((i) => activeViewIdSet.has(i.studentId))
+        .sort((a, b) => a.installmentNumber - b.installmentNumber)
     : [];
   const activeViewAttendance = activeViewStudent
     ? attendance.filter((a) => a.studentId === activeViewStudent.id).sort((a, b) => b.date.localeCompare(a.date))
     : [];
+
+  // Build non-sensitive unique QR payload for the active student
+  const getStudentQrPayload = (student: Student) =>
+    JSON.stringify({
+      type: "classetu_student",
+      studentId: student.id,
+      instituteId: student.instituteId || auth.currentUser?.uid || ""
+    });
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!activeViewStudent) {
+      setStudentQrDataUrl("");
+      setIsQrModalOpen(false);
+      return;
+    }
+
+    const payload = getStudentQrPayload(activeViewStudent);
+    QRCode.toDataURL(payload, {
+      errorCorrectionLevel: "M",
+      margin: 2,
+      width: 512,
+      color: {
+        dark: "#0f172a",
+        light: "#ffffff"
+      }
+    })
+      .then((url) => {
+        if (!cancelled) setStudentQrDataUrl(url);
+      })
+      .catch((err) => {
+        console.error("Failed to generate student QR code:", err);
+        if (!cancelled) setStudentQrDataUrl("");
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeViewStudent?.id, activeViewStudent?.instituteId]);
+
+  const handleDownloadStudentQr = async (student: Student) => {
+    try {
+      setQrDownloading(true);
+      const qrData = await QRCode.toDataURL(getStudentQrPayload(student), {
+        errorCorrectionLevel: "H",
+        margin: 2,
+        width: 480,
+        color: {
+          dark: "#0f172a",
+          light: "#ffffff"
+        }
+      });
+
+      const canvas = document.createElement("canvas");
+      const width = 600;
+      const height = 760;
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      // White card background
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, width, height);
+
+      // Emerald top header bar
+      ctx.fillStyle = "#059669";
+      ctx.fillRect(0, 0, width, 118);
+
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 28px sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText("ClasSetu • Student ID QR", width / 2, 54);
+
+      ctx.fillStyle = "#d1fae5";
+      ctx.font = "600 18px sans-serif";
+      ctx.fillText(student.gradeLevel || student.grade || "Student", width / 2, 90);
+
+      // Draw QR image
+      const img = new Image();
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = (e) => reject(e);
+        img.src = qrData;
+      });
+      ctx.drawImage(img, (width - 420) / 2, 150, 420, 420);
+
+      // Border around QR
+      ctx.strokeStyle = "#e2e8f0";
+      ctx.lineWidth = 3;
+      ctx.strokeRect((width - 420) / 2 - 6, 144, 432, 432);
+
+      // Student name & ID footer
+      ctx.fillStyle = "#0f172a";
+      ctx.font = "bold 30px sans-serif";
+      ctx.fillText(student.name, width / 2, 628);
+
+      ctx.fillStyle = "#047857";
+      ctx.font = "bold 22px monospace";
+      ctx.fillText(`ID: ${student.id}`, width / 2, 668);
+
+      ctx.fillStyle = "#64748b";
+      ctx.font = "500 15px sans-serif";
+      ctx.fillText("Scan to verify student identity", width / 2, 712);
+
+      const safeName = student.name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "student";
+      const link = document.createElement("a");
+      link.href = canvas.toDataURL("image/png");
+      link.download = `${safeName}_${student.id}_QR.png`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } catch (err) {
+      console.error("Failed to download student QR code:", err);
+    } finally {
+      setQrDownloading(false);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -1808,6 +1879,12 @@ export default function StudentManagerView({
                 </div>
               </div>
 
+              {editError && (
+                <div className="p-3 bg-rose-50 border-l-4 border-rose-500 rounded-lg text-rose-800 text-xs font-semibold">
+                  {editError}
+                </div>
+              )}
+
               <div className="flex gap-3 pt-4 border-t">
                 <button 
                   type="button" 
@@ -1821,7 +1898,7 @@ export default function StudentManagerView({
                   <Trash2 className="w-4 h-4" /> Delete
                 </button>
                 <button type="button" onClick={() => setIsEditId(null)} className="flex-1 bg-slate-100 py-3 rounded-xl font-bold text-sm text-slate-700 cursor-pointer">Cancel</button>
-                <button type="submit" className="flex-1 bg-emerald-600 text-white hover:bg-emerald-700 py-3 rounded-xl font-bold text-sm cursor-pointer shadow-md">Save Changes</button>
+                <button type="submit" disabled={isSavingEdit} className="flex-1 bg-emerald-600 text-white hover:bg-emerald-700 py-3 rounded-xl font-bold text-sm cursor-pointer shadow-md disabled:opacity-50">{isSavingEdit ? "Saving..." : "Save Changes"}</button>
               </div>
 
             </form>
@@ -1886,11 +1963,45 @@ export default function StudentManagerView({
                       <p className="text-[8px] text-emerald-200 uppercase tracking-widest">ID Card ID</p>
                       <p className="font-mono text-xs font-bold leading-none mt-1">{activeViewStudent.id}</p>
                     </div>
-                    <div className="bg-white p-1 rounded">
-                      {/* Simulation vector barcode representation */}
-                      <QrCode className="w-8 h-8 text-slate-800" />
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => studentQrDataUrl && setIsQrModalOpen(true)}
+                      title="Click to enlarge scannable QR code"
+                      className="bg-white p-1.5 rounded-lg shadow-md hover:scale-105 transition-transform cursor-pointer focus:outline-none focus:ring-2 focus:ring-white/80"
+                    >
+                      {studentQrDataUrl ? (
+                        <img
+                          src={studentQrDataUrl}
+                          alt={`QR code for ${activeViewStudent.name}`}
+                          className="w-16 h-16 block"
+                        />
+                      ) : (
+                        <div className="w-16 h-16 flex items-center justify-center">
+                          <QrCode className="w-8 h-8 text-slate-400 animate-pulse" />
+                        </div>
+                      )}
+                    </button>
                   </div>
+                </div>
+
+                {/* QR Actions */}
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => studentQrDataUrl && setIsQrModalOpen(true)}
+                    disabled={!studentQrDataUrl}
+                    className="bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-emerald-800 py-2.5 px-3 rounded-xl font-bold text-xs cursor-pointer flex items-center justify-center gap-1.5 transition-all disabled:opacity-50"
+                  >
+                    <Maximize2 className="w-3.5 h-3.5" /> View Large QR
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleDownloadStudentQr(activeViewStudent)}
+                    disabled={!studentQrDataUrl || qrDownloading}
+                    className="bg-emerald-600 hover:bg-emerald-700 text-white py-2.5 px-3 rounded-xl font-bold text-xs cursor-pointer flex items-center justify-center gap-1.5 transition-all shadow-sm disabled:opacity-50"
+                  >
+                    <ArrowDownToLine className="w-3.5 h-3.5" /> {qrDownloading ? "Saving..." : "Download QR"}
+                  </button>
                 </div>
 
                 {/* Profile detail list */}
@@ -1915,7 +2026,7 @@ export default function StudentManagerView({
                   <div>
                     <p className="text-slate-400">Registration details</p>
                     <p className="font-semibold text-slate-700 mt-0.5">Admission: {activeViewStudent.admissionDate}</p>
-                    <p className="text-slate-500 text-[11px] mt-0.5">Fees: ₹{(activeViewStudent.feesAmount ?? 0).toLocaleString()} ({(activeViewStudent.feesPlan || "quarterly").toUpperCase()})</p>
+                    <p className="text-slate-500 text-[11px] mt-0.5">Fees: ₹{(Number(activeViewStudent.totalFee ?? activeViewStudent.totalFees ?? activeViewStudent.feesAmount ?? 0) || 0).toLocaleString()} ({String(activeViewStudent.paymentTerms || activeViewStudent.feesPlan || "quarterly").toUpperCase()})</p>
                   </div>
                 </div>
 
@@ -1954,7 +2065,7 @@ export default function StudentManagerView({
                       <DollarSign className="w-5 h-5 text-emerald-600" /> Fee Installments & Billing Splits
                     </h4>
                     <span className="text-xs bg-emerald-50 py-1 px-2.5 rounded-lg font-bold text-emerald-800 border border-emerald-100">
-                      Plan: {(activeViewStudent.feesPlan || "quarterly").toUpperCase()}
+                      Plan: {String(activeViewStudent.paymentTerms || activeViewStudent.feesPlan || "quarterly").toUpperCase()}
                     </span>
                   </div>
 
@@ -1963,8 +2074,8 @@ export default function StudentManagerView({
                       const isPaid = inst.status === "Paid";
                       const isPartial = inst.status === "Partially Paid";
                       const isUnpaid = inst.status === "Unpaid";
-                      const outstanding = inst.amount - inst.paidAmount;
-                      const pct = Math.round((inst.paidAmount / inst.amount) * 100);
+                      const outstanding = Math.max(0, inst.amount - inst.paidAmount);
+                      const pct = inst.amount > 0 ? Math.min(100, Math.round((inst.paidAmount / inst.amount) * 100)) : 0;
 
                       return (
                         <div key={inst.id} className={`p-4 rounded-2xl border transition-all ${
@@ -2088,18 +2199,18 @@ export default function StudentManagerView({
                     <div className="grid grid-cols-2 md:grid-cols-3 gap-2">
                       {activeViewAttendance.map((rec, idx) => {
                         const isPresent = rec.status === "Present";
-                        const isLeave = rec.status === "Leave";
+                        const isLate = rec.status === "Late";
                         return (
                           <div key={`${rec.date}-${idx}`} className={`p-3 rounded-xl border flex items-center justify-between text-xs font-semibold ${
                             isPresent 
                               ? "bg-emerald-50/50 text-emerald-800 border-emerald-100" 
-                              : isLeave
+                              : isLate
                               ? "bg-amber-50/50 text-amber-800 border-amber-100"
                               : "bg-rose-50 text-rose-800 border-rose-100"
                           }`}>
                             <span className="font-mono">{rec.date}</span>
                             <span className={`text-[10px] uppercase font-black px-1.5 py-0.5 rounded ${
-                              isPresent ? "bg-emerald-200 text-emerald-800" : isLeave ? "bg-amber-200 text-amber-850" : "bg-rose-200 text-rose-800"
+                              isPresent ? "bg-emerald-200 text-emerald-800" : isLate ? "bg-amber-200 text-amber-850" : "bg-rose-200 text-rose-800"
                             }`}>{rec.status}</span>
                           </div>
                         );
@@ -2243,15 +2354,11 @@ export default function StudentManagerView({
                   </button>
                 </form>
               ) : (
-                /* Read-Only Preview Screen */
+                /* Minimal Non-Sensitive Preview Screen */
                 <div className="space-y-5 animate-fade-in">
-                  {transferPreviewStudent.isNoPinTransfer && (
-                    <div className="bg-amber-50 border border-amber-200 p-4 rounded-2xl flex items-start gap-3">
-                      <div className="p-1 bg-amber-100 text-amber-800 rounded-lg shrink-0 text-sm">⚠️</div>
-                      <div className="text-xs text-amber-850 space-y-1">
-                        <p className="font-bold">Prior Session Reset Record Detected</p>
-                        <p className="leading-relaxed">This student profile was previously archived during a master session reset. Under session transition rules, this record can be re-enrolled directly without OTP verification.</p>
-                      </div>
+                  {transferPreviewStudent.isOwnedByCurrentInstitute && (
+                    <div className="bg-amber-50 border border-amber-200 p-4 rounded-2xl text-xs text-amber-850 font-semibold">
+                      This student is already enrolled in your institute.
                     </div>
                   )}
 
@@ -2261,65 +2368,23 @@ export default function StudentManagerView({
                     </div>
                     <div>
                       <h4 className="font-display font-bold text-slate-800 text-base">{transferPreviewStudent.name}</h4>
-                      <p className="text-[11px] font-mono text-slate-500 font-semibold">{transferPreviewStudent.id}</p>
+                      <p className="text-[11px] font-mono text-slate-500 font-semibold">{transferPreviewStudent.serialNo || transferPreviewStudent.id}</p>
                     </div>
-                    <span className="ml-auto bg-indigo-100 text-indigo-850 text-[10px] font-bold px-2.5 py-1 rounded-full border border-indigo-150">
-                      {transferPreviewStudent.grade || "Grade 10"}
-                    </span>
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-4 text-xs">
-                    <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-100 space-y-1">
-                      <p className="text-slate-400 text-[10px] uppercase font-bold tracking-wider">Parent Details</p>
-                      <p className="font-bold text-slate-700">{transferPreviewStudent.parentName}</p>
-                      <p className="text-slate-500">{transferPreviewStudent.parentMobile}</p>
-                    </div>
-                    <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-100 space-y-1">
-                      <p className="text-slate-400 text-[10px] uppercase font-bold tracking-wider">Academic Fees Plan</p>
-                      <p className="font-bold text-slate-700">₹{(transferPreviewStudent.feesAmount ?? 0).toLocaleString()}</p>
-                      <p className="text-slate-500 font-semibold uppercase">{transferPreviewStudent.feesPlan || "quarterly"}</p>
-                    </div>
-                  </div>
-
-                  <div className="bg-slate-50 p-4 rounded-2xl border border-slate-100 space-y-3">
-                    <p className="text-slate-500 font-semibold text-xs flex items-center gap-1.5 border-b pb-1.5">
-                      📊 Historical Academic &amp; Attendance Records
-                    </p>
-                    <div className="grid grid-cols-3 gap-2 text-center">
-                      <div className="bg-white p-2.5 rounded-xl border border-slate-200/60">
-                        <p className="text-[10px] text-slate-400 uppercase font-bold">Attendance</p>
-                        <p className="text-lg font-extrabold text-emerald-600 mt-0.5">88%</p>
-                        <span className="text-[9px] text-slate-400 block font-medium">Regular Status</span>
-                      </div>
-                      <div className="bg-white p-2.5 rounded-xl border border-slate-200/60">
-                        <p className="text-[10px] text-slate-400 uppercase font-bold">Math Mark</p>
-                        <p className="text-lg font-extrabold text-indigo-650 mt-0.5">85<span className="text-xs text-slate-400 font-normal">/100</span></p>
-                        <span className="text-[9px] text-slate-400 block font-medium">Grade A</span>
-                      </div>
-                      <div className="bg-white p-2.5 rounded-xl border border-slate-200/60">
-                        <p className="text-[10px] text-slate-400 uppercase font-bold">Sci Mark</p>
-                        <p className="text-lg font-extrabold text-indigo-650 mt-0.5">90<span className="text-xs text-slate-400 font-normal">/100</span></p>
-                        <span className="text-[9px] text-slate-400 block font-medium">Grade A+</span>
-                      </div>
-                    </div>
-                    <div className="text-[10px] text-slate-500 leading-relaxed italic bg-indigo-50/30 p-2.5 rounded-xl text-center">
-                      ℹ️ Preview is locked. Full historic installments and attendance sheets will download after confirmation.
-                    </div>
-                  </div>
-
-                  {transferPreviewStudent.isNoPinTransfer && (
-                    <label className="flex items-start gap-2.5 bg-indigo-50/40 p-4 rounded-2xl border border-indigo-150 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={consentChecked}
-                        onChange={(e) => setConsentChecked(e.target.checked)}
-                        className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
-                      />
-                      <span className="text-[11px] font-medium text-slate-700 leading-relaxed">
-                        I confirm that the parent is present and has authorized this academic enrollment transfer.
+                    {transferPreviewStudent.grade && (
+                      <span className="ml-auto bg-indigo-100 text-indigo-850 text-[10px] font-bold px-2.5 py-1 rounded-full border border-indigo-150">
+                        {transferPreviewStudent.grade}
                       </span>
-                    </label>
-                  )}
+                    )}
+                  </div>
+
+                  <div className="bg-slate-50 p-4 rounded-xl border border-slate-100 text-xs space-y-1">
+                    <p className="text-slate-400 text-[10px] uppercase font-bold tracking-wider">Current Institute</p>
+                    <p className="font-bold text-slate-700">{transferPreviewStudent.currentInstituteName}</p>
+                  </div>
+
+                  <div className="text-[11px] text-slate-500 leading-relaxed bg-indigo-50/30 p-3 rounded-xl border border-indigo-100/40">
+                    For student privacy, contact and fee details are hidden until the current institute approves this transfer request.
+                  </div>
 
                   {transferPreviewError && (
                     <div className="bg-rose-50 border border-rose-100 text-rose-750 p-3 rounded-xl text-xs font-semibold">
@@ -2341,26 +2406,72 @@ export default function StudentManagerView({
                     <button
                       type="button"
                       onClick={handleConfirmTransfer}
-                      disabled={transferPreviewLoading || (transferPreviewStudent.isNoPinTransfer && !consentChecked)}
+                      disabled={transferPreviewLoading || transferPreviewStudent.isOwnedByCurrentInstitute}
                       className="flex-1 py-3 bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-200 disabled:text-slate-400 text-white font-bold rounded-xl text-xs transition-colors cursor-pointer flex items-center justify-center gap-1.5 shadow-md hover:shadow-indigo-100 disabled:cursor-not-allowed"
                     >
                       {transferPreviewLoading ? (
                         <>
                           <RefreshCw className="w-3.5 h-3.5 animate-spin" /> Processing...
                         </>
-                      ) : transferPreviewStudent.isRequestTransfer ? (
-                        <>
-                          <Send className="w-3.5 h-3.5" /> Submit Transfer Request
-                        </>
                       ) : (
                         <>
-                          <Check className="w-3.5 h-3.5" /> Confirm &amp; Accept Transfer
+                          <Send className="w-3.5 h-3.5" /> Submit Transfer Request
                         </>
                       )}
                     </button>
                   </div>
                 </div>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Enlarged Scannable Student QR Modal */}
+      {isQrModalOpen && activeViewStudent && studentQrDataUrl && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-900/75 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setIsQrModalOpen(false);
+          }}
+        >
+          <div className="bg-white rounded-3xl shadow-2xl border border-emerald-100 w-full max-w-sm overflow-hidden animate-fade-in">
+            <div className="bg-emerald-gradient px-6 py-4 text-white flex justify-between items-center">
+              <div>
+                <h4 className="font-display font-bold text-base leading-tight">{activeViewStudent.name}</h4>
+                <p className="text-[11px] text-emerald-100 font-mono mt-0.5">{activeViewStudent.id}</p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsQrModalOpen(false)}
+                className="text-white/80 hover:text-white p-1 rounded-lg cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-6 flex flex-col items-center space-y-4">
+              <div className="bg-white p-3 rounded-2xl border-2 border-emerald-100 shadow-inner">
+                <img
+                  src={studentQrDataUrl}
+                  alt={`Unique QR code for ${activeViewStudent.name}`}
+                  className="w-60 h-60 block"
+                />
+              </div>
+              <div className="text-center space-y-1">
+                <p className="text-xs font-bold text-slate-700">{activeViewStudent.gradeLevel || activeViewStudent.grade}</p>
+                <p className="text-[11px] text-slate-500">
+                  Contains only Student ID &amp; Institute ID (no personal phone or fee data).
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleDownloadStudentQr(activeViewStudent)}
+                disabled={qrDownloading}
+                className="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-3 rounded-xl font-bold text-xs cursor-pointer flex items-center justify-center gap-2 transition-all shadow-sm disabled:opacity-50"
+              >
+                <ArrowDownToLine className="w-4 h-4" />
+                {qrDownloading ? "Generating PNG..." : "Download QR Card (PNG)"}
+              </button>
             </div>
           </div>
         </div>

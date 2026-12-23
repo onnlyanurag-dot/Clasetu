@@ -1,13 +1,15 @@
-import React, { useState } from "react";
+import React, { useState, useEffect } from "react";
 import { KeyRound, ShieldAlert, CheckCircle2, Lock, Mail, ChevronRight, CornerDownRight, Eye, EyeOff } from "lucide-react";
-import { signInWithEmailAndPassword, sendPasswordResetEmail } from "firebase/auth";
-import { auth } from "../firebase";
+import { signInWithEmailAndPassword, sendPasswordResetEmail, signOut } from "firebase/auth";
+import { auth, verifyInstituteAdminAccess, INSTITUTE_OWNER_DENIAL_REASON } from "../firebase";
 
 interface AuthPageProps {
-  onLoginSuccess: (token: string, adminUser: { email: string; name: string }) => void;
+  onLoginSuccess: (adminUser: { email: string; name: string }) => void;
+  externalError?: string;
+  onClearExternalError?: () => void;
 }
 
-export default function AuthPage({ onLoginSuccess }: AuthPageProps) {
+export default function AuthPage({ onLoginSuccess, externalError, onClearExternalError }: AuthPageProps) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
@@ -17,6 +19,12 @@ export default function AuthPage({ onLoginSuccess }: AuthPageProps) {
 
   // States for password recovery flow
   const [isForgotMode, setIsForgotMode] = useState(false);
+
+  useEffect(() => {
+    if (externalError) {
+      setError(externalError);
+    }
+  }, [externalError]);
 
   const handleLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -29,13 +37,22 @@ export default function AuthPage({ onLoginSuccess }: AuthPageProps) {
       return;
     }
     setError("");
+    onClearExternalError?.();
     setSuccess("");
     setLoading(true);
 
     try {
       const userCredential = await signInWithEmailAndPassword(auth, email, password);
       const user = userCredential.user;
-      onLoginSuccess("fb-token-" + user.uid, {
+
+      const access = await verifyInstituteAdminAccess(user);
+      if (!access.allowed) {
+        await signOut(auth);
+        setError(access.reason || INSTITUTE_OWNER_DENIAL_REASON);
+        return;
+      }
+
+      onLoginSuccess({
         email: user.email || email,
         name: user.email?.split("@")[0] || "Institute Admin"
       });
@@ -59,6 +76,7 @@ export default function AuthPage({ onLoginSuccess }: AuthPageProps) {
       return;
     }
     setError("");
+    onClearExternalError?.();
     setSuccess("");
     setLoading(true);
 
@@ -94,10 +112,10 @@ export default function AuthPage({ onLoginSuccess }: AuthPageProps) {
         </div>
 
         <div className="p-8">
-          {error && (
-            <div className="mb-6 p-4 bg-rose-50 border-l-4 border-rose-500 rounded-r-lg text-rose-800 text-sm flex items-start gap-2 animate-pulse" id="auth-error">
+          {(error || externalError) && (
+            <div className="mb-6 p-4 bg-rose-50 border-l-4 border-rose-500 rounded-r-lg text-rose-800 text-sm flex items-start gap-2" id="auth-error">
               <ShieldAlert className="w-5 h-5 flex-shrink-0 mt-0.5" />
-              <span>{error}</span>
+              <span>{error || externalError}</span>
             </div>
           )}
 

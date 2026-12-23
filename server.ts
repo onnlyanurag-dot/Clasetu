@@ -1,11 +1,11 @@
 import express from "express";
 import path from "path";
+import crypto from "crypto";
 import { createServer as createViteServer } from "vite";
-import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
 import { initializeApp, getApps, cert } from "firebase-admin/app";
 import { getAuth, DecodedIdToken } from "firebase-admin/auth";
-import { getFirestore } from "firebase-admin/firestore";
+import { getFirestore, FieldValue } from "firebase-admin/firestore";
 import rateLimit from "express-rate-limit";
 
 dotenv.config();
@@ -40,7 +40,6 @@ if (!getApps().length) {
     });
     console.log("[Firebase Admin] Initialized with FIREBASE_CLIENT_EMAIL & FIREBASE_PRIVATE_KEY");
   } else {
-    // Default ADC or project-level verification
     initializeApp({ projectId: FIREBASE_PROJECT_ID });
     console.log(`[Firebase Admin] Initialized with projectId: ${FIREBASE_PROJECT_ID}`);
   }
@@ -50,81 +49,85 @@ export const adminAuth = getAuth();
 export const firestore = getFirestore();
 
 // ==========================================
-// 2. SCHEMAS & INTERFACES
+// 2. STRICT 6-LAYER SCHEMAS & INTERFACES
 // ==========================================
+export type AttendanceStatus = "Present" | "Absent" | "Late";
+
 export interface AuthenticatedRequest extends express.Request {
   user?: DecodedIdToken;
   instituteId?: string;
+  role?: "owner" | "teacher";
+  assignedBatches?: string[];
 }
 
-export interface InstituteSettings {
+export interface InstituteDoc {
+  instituteId: string;
   name: string;
-  logo: string;
-  address: string;
-  contact: string;
-}
-
-export interface Student {
-  id: string;
-  name: string;
-  parentName: string;
-  parentMobile: string;
-  alternateMobile: string;
-  class: string;
-  schoolName: string;
-  schoolTiming: string;
-  preferredTuitionTiming: string;
-  reasonForPreferredTiming: string;
-  subjects: string[];
-  admissionDate: string;
-  feesAmount: number;
-  feesPlan: "quarterly" | "half-yearly";
-  batchId: string | null;
-  status: "active" | "inactive" | "ACTIVE" | "ARCHIVED" | "READY_TO_TRANSFER";
-  instituteId?: string;
-  grade?: string;
+  phone: string;
   createdAt?: string;
   updatedAt?: string;
+  billingModel?: string;
+  isSmsEnabled?: boolean;
+  isSubscribed?: boolean;
+  isWhatsAppEnabled?: boolean;
+  smsSent?: number;
+  whatsappSent?: number;
 }
 
-export interface Batch {
-  id: string;
-  name: string;
-  startTime: string;
-  endTime: string;
-  capacity: number;
-  days: string[];
-  createdAt?: string;
-  updatedAt?: string;
-}
-
-export interface AttendanceRecord {
+export interface BatchDoc {
   id?: string;
+  instituteId: string;
+  name: string;
+  timings: string;
+  createdAt: string;
+}
+
+export interface TeacherDoc {
+  id?: string;
+  instituteId: string;
+  name: string;
+  email: string;
+  assignedBatches: string[];
+  createdAt?: string;
+}
+
+export interface StudentDoc {
+  id?: string;
+  instituteId: string;
+  batchId: string | null;
+  serialNo: number | string;
+  name: string;
+  parentMobile: string;
+  status: "active" | "inactive" | "ACTIVE" | "ARCHIVED" | "READY_TO_TRANSFER";
+  parentName?: string;
+  grade?: string;
+  schoolName?: string;
+  feesAmount?: number;
+  feesPlan?: "quarterly" | "half-yearly";
+  admissionDate?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface AttendanceDoc {
+  id?: string;
+  instituteId: string;
+  batchId: string;
+  studentId: string;
   date: string;
-  studentId: string;
-  status: "Present" | "Absent";
-  markedAt?: string;
+  status: AttendanceStatus;
 }
 
-export interface FeeInstallment {
-  id: string;
+export interface FeeDoc {
+  id?: string;
+  instituteId: string;
   studentId: string;
-  installmentNumber: number;
   amount: number;
-  dueDate: string;
   status: "Paid" | "Partially Paid" | "Unpaid";
-  paidAmount: number;
+  dueDate: string;
+  paidAmount?: number;
+  installmentNumber?: number;
   paymentDate?: string;
-}
-
-export interface Notice {
-  id: string;
-  title: string;
-  body: string;
-  recipientType: "All Students" | "All Parents" | "Selected Students";
-  recipients: string[];
-  sentAt: string;
-  status: "Delivered" | "Failed";
 }
 
 export interface NotificationLog {
@@ -134,49 +137,57 @@ export interface NotificationLog {
   recipientMobile: string;
   text: string;
   sentAt: string;
-  status: "Sent" | "Blocked" | "Delivered" | "Failed" | string;
-  medium?: "WhatsApp" | "SMS";
+  status: "Sent" | "Blocked" | "Delivered" | "Failed";
+  medium: "WhatsApp" | "SMS";
 }
 
-export interface MetaWhatsAppConfig {
-  accessToken: string;
-  phoneNumberId: string;
-  businessAccountId: string;
-  defaultTemplate: string;
-  languageCode: string;
+// ==========================================
+// 3. WHATSAPP ENV CONFIG (NO HARDCODED IDS / TOKENS, NEVER IN FIRESTORE)
+// ==========================================
+function getWhatsAppEnvConfig() {
+  return {
+    accessToken: (process.env.WHATSAPP_ACCESS_TOKEN || process.env.WHATSAPP_API_TOKEN || "").trim(),
+    phoneNumberId: (process.env.WHATSAPP_PHONE_NUMBER_ID || "").trim(),
+    businessAccountId: (process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || "").trim(),
+    defaultTemplate: (process.env.WHATSAPP_DEFAULT_TEMPLATE || "hello_world").trim(),
+    languageCode: (process.env.WHATSAPP_LANGUAGE_CODE || "en_US").trim(),
+  };
 }
 
-let activeWhatsAppConfig: MetaWhatsAppConfig = {
-  accessToken: process.env.WHATSAPP_ACCESS_TOKEN || process.env.WHATSAPP_API_TOKEN || "",
-  phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID || "1314273115097110",
-  businessAccountId: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID || "1537660763931011",
-  defaultTemplate: process.env.WHATSAPP_DEFAULT_TEMPLATE || "hello_world",
-  languageCode: process.env.WHATSAPP_LANGUAGE_CODE || "en_US"
-};
-
 // ==========================================
-// 3. MULTI-TENANT FIRESTORE PATH HELPERS
+// 4. TOP-LEVEL 6-LAYER FIRESTORE HELPERS
 // ==========================================
-export const getInstituteDoc = (instituteId: string) => firestore.collection("institutes").doc(instituteId);
-export const getStudentsCol = (instituteId: string) => getInstituteDoc(instituteId).collection("students");
-export const getBatchesCol = (instituteId: string) => getInstituteDoc(instituteId).collection("batches");
-export const getAttendanceCol = (instituteId: string) => getInstituteDoc(instituteId).collection("attendance");
-export const getInstallmentsCol = (instituteId: string) => getInstituteDoc(instituteId).collection("installments");
-export const getNoticesCol = (instituteId: string) => getInstituteDoc(instituteId).collection("notices");
-export const getLogsCol = (instituteId: string) => getInstituteDoc(instituteId).collection("logs");
+export const institutesCol = () => firestore.collection("institutes");
+export const batchesCol = () => firestore.collection("batches");
+export const teachersCol = () => firestore.collection("teachers");
+export const studentsCol = () => firestore.collection("students");
+export const attendanceCol = () => firestore.collection("attendance");
+export const feesCol = () => firestore.collection("fees");
+export const transferRequestsCol = () => firestore.collection("transfer_requests");
 
-// Helper to generate distinct IDs
+function isValidDocId(id: unknown): id is string {
+  return (
+    typeof id === "string" &&
+    id.trim().length > 0 &&
+    id.trim().length <= 128 &&
+    /^[A-Za-z0-9_-]+$/.test(id.trim())
+  );
+}
+
+const transferLookupLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: "Too many transfer lookup attempts. Please wait a minute and try again." },
+});
+
 function generateId(prefix: string): string {
-  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-  let random = "";
-  for (let i = 0; i < 6; i++) {
-    random += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
+  const random = crypto.randomBytes(4).toString("hex").toUpperCase();
   const year = new Date().getFullYear();
   return `${prefix}-${year}-${random}`;
 }
 
-// Format mobile for WhatsApp Cloud API
 function formatWhatsAppNumber(phone: string): string {
   let clean = (phone || "").replace(/\D/g, "");
   if (clean.length === 11 && clean.startsWith("0")) {
@@ -188,7 +199,13 @@ function formatWhatsAppNumber(phone: string): string {
   return clean;
 }
 
-// Meta WhatsApp Cloud API dispatcher
+function maskMobile(phone: string): string {
+  const clean = (phone || "").replace(/\D/g, "");
+  if (clean.length <= 4) return "****";
+  return `${"*".repeat(Math.max(0, clean.length - 4))}${clean.slice(-4)}`;
+}
+
+// Meta WhatsApp Cloud API dispatcher (reads credentials strictly from env)
 async function sendMetaWhatsAppMessage(
   recipientPhone: string,
   options: {
@@ -197,39 +214,43 @@ async function sendMetaWhatsAppMessage(
     languageCode?: string;
     parameters?: string[];
     textMessage?: string;
-    overrideConfig?: Partial<MetaWhatsAppConfig>;
   }
 ) {
-  const token = options.overrideConfig?.accessToken || activeWhatsAppConfig.accessToken;
-  const phoneId = options.overrideConfig?.phoneNumberId || activeWhatsAppConfig.phoneNumberId;
-
-  if (!token || !phoneId) {
+  const cfg = getWhatsAppEnvConfig();
+  if (!cfg.accessToken || !cfg.phoneNumberId) {
     return {
       success: false,
-      error: "Meta WhatsApp credentials unconfigured. Please configure WhatsApp Cloud API credentials.",
-      simulated: true
+      error: "WhatsApp Cloud API credentials are not configured in server environment variables / Secret Manager.",
+      simulated: true,
     };
   }
 
   const cleanPhone = formatWhatsAppNumber(recipientPhone);
-  const graphUrl = `https://graph.facebook.com/v21.0/${phoneId}/messages`;
+  if (cleanPhone.length < 10) {
+    return {
+      success: false,
+      error: "Student parent mobile number in Firestore is missing or invalid.",
+    };
+  }
 
-  let payload: any = {
+  const graphUrl = `https://graph.facebook.com/v21.0/${cfg.phoneNumberId}/messages`;
+
+  const payload: any = {
     messaging_product: "whatsapp",
     recipient_type: "individual",
-    to: cleanPhone
+    to: cleanPhone,
   };
 
   if (options.type === "text" && options.textMessage) {
     payload.type = "text";
     payload.text = { preview_url: false, body: options.textMessage };
   } else {
+    const tName = options.templateName || cfg.defaultTemplate || "hello_world";
+    const lang = options.languageCode || cfg.languageCode || "en_US";
     payload.type = "template";
-    const tName = options.templateName || activeWhatsAppConfig.defaultTemplate || "hello_world";
-    const lang = options.languageCode || activeWhatsAppConfig.languageCode || "en_US";
     payload.template = {
       name: tName,
-      language: { code: lang }
+      language: { code: lang },
     };
 
     if (tName !== "hello_world" && options.parameters && options.parameters.length > 0) {
@@ -238,9 +259,9 @@ async function sendMetaWhatsAppMessage(
           type: "body",
           parameters: options.parameters.map((p) => ({
             type: "text",
-            text: p
-          }))
-        }
+            text: p,
+          })),
+        },
       ];
     }
   }
@@ -250,9 +271,9 @@ async function sendMetaWhatsAppMessage(
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`
+        Authorization: `Bearer ${cfg.accessToken}`,
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
     });
 
     const data = await res.json();
@@ -260,50 +281,13 @@ async function sendMetaWhatsAppMessage(
       return {
         success: true,
         messageId: data.messages[0].id,
-        recipient: cleanPhone,
-        rawResponse: data
-      };
-    } else {
-      console.warn(`[Meta WhatsApp Primary Failed] ${data.error?.message || JSON.stringify(data.error)}. Trying fallback hello_world...`);
-      const fallbackPayload = {
-        messaging_product: "whatsapp",
-        recipient_type: "individual",
-        to: cleanPhone,
-        type: "template",
-        template: {
-          name: "hello_world",
-          language: { code: "en_US" }
-        }
-      };
-      try {
-        const fallbackRes = await fetch(graphUrl, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "Authorization": `Bearer ${token}`
-          },
-          body: JSON.stringify(fallbackPayload)
-        });
-        const fallbackData = await fallbackRes.json();
-        if (fallbackRes.ok && fallbackData.messages?.[0]?.id) {
-          return {
-            success: true,
-            messageId: fallbackData.messages[0].id,
-            recipient: cleanPhone,
-            rawResponse: fallbackData
-          };
-        }
-      } catch (fbErr) {
-        console.error("[Meta WhatsApp Fallback Error]", fbErr);
-      }
-
-      return {
-        success: false,
-        error: data.error?.message || data.error?.error_data?.details || "Meta Cloud API request failed",
-        metaError: data.error,
-        rawResponse: data
       };
     }
+
+    return {
+      success: false,
+      error: data.error?.message || data.error?.error_data?.details || "Meta Cloud API request failed",
+    };
   } catch (err: any) {
     return {
       success: false,
@@ -312,39 +296,55 @@ async function sendMetaWhatsAppMessage(
   }
 }
 
-// Calculate installment dates for fee generation
+function normalizeAttendanceStatus(raw: unknown): AttendanceStatus | null {
+  if (typeof raw !== "string") return null;
+  const val = raw.trim().toLowerCase();
+  if (val === "present" || val === "p") return "Present";
+  if (val === "absent" || val === "a") return "Absent";
+  if (val === "late" || val === "l" || val === "leave") return "Late";
+  return null;
+}
+
 function calculateInstallmentDueDates(admissionDateStr: string, feesPlan: "quarterly" | "half-yearly"): string[] {
   const parts = (admissionDateStr || new Date().toISOString().split("T")[0]).split("-");
   const admYear = parseInt(parts[0], 10) || new Date().getFullYear();
-  const admMonth = parseInt(parts[1], 10) || (new Date().getMonth() + 1);
+  const admMonth = parseInt(parts[1], 10) || new Date().getMonth() + 1;
   const admDay = parseInt(parts[2], 10) || new Date().getDate();
+  const academicStartYear = admMonth < 4 ? admYear - 1 : admYear;
+  const clampDay = (day: number, month: number) => Math.min(day, month === 11 ? 30 : 31);
 
-  let academicStartYear = admYear;
-  if (admMonth < 4) {
-    academicStartYear = admYear - 1;
-  }
-
-  const clampDay = (day: number, month: number) => {
-    let maxDays = 31;
-    if (month === 11) maxDays = 30;
-    return Math.min(day, maxDays);
-  };
-
-  const dates: string[] = [];
   if (feesPlan === "quarterly") {
-    dates.push(`${academicStartYear}-05-${String(clampDay(admDay, 5)).padStart(2, "0")}`);
-    dates.push(`${academicStartYear}-08-${String(clampDay(admDay, 8)).padStart(2, "0")}`);
-    dates.push(`${academicStartYear}-11-${String(clampDay(admDay, 11)).padStart(2, "0")}`);
-    dates.push(`${academicStartYear + 1}-01-${String(clampDay(admDay, 1)).padStart(2, "0")}`);
-  } else {
-    dates.push(`${academicStartYear}-05-${String(clampDay(admDay, 5)).padStart(2, "0")}`);
-    dates.push(`${academicStartYear}-11-${String(clampDay(admDay, 11)).padStart(2, "0")}`);
+    return [
+      `${academicStartYear}-05-${String(clampDay(admDay, 5)).padStart(2, "0")}`,
+      `${academicStartYear}-08-${String(clampDay(admDay, 8)).padStart(2, "0")}`,
+      `${academicStartYear}-11-${String(clampDay(admDay, 11)).padStart(2, "0")}`,
+      `${academicStartYear + 1}-01-${String(clampDay(admDay, 1)).padStart(2, "0")}`,
+    ];
   }
-  return dates;
+  return [
+    `${academicStartYear}-05-${String(clampDay(admDay, 5)).padStart(2, "0")}`,
+    `${academicStartYear}-11-${String(clampDay(admDay, 11)).padStart(2, "0")}`,
+  ];
+}
+
+// Strict helper to verify student ownership & read parentMobile exclusively from Firestore
+async function getScopedStudent(instituteId: string, studentId: string): Promise<StudentDoc | null> {
+  if (!studentId || typeof studentId !== "string") return null;
+  const snap = await studentsCol().doc(studentId.trim()).get();
+  if (!snap.exists) return null;
+  const data = snap.data() as StudentDoc;
+  if (data.instituteId !== instituteId) return null;
+  return { id: snap.id, ...data };
+}
+
+function csvEscape(val: unknown): string {
+  const s = String(val ?? "");
+  const neutralized = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  return `"${neutralized.replace(/"/g, '""')}"`;
 }
 
 // ==========================================
-// 4. INPUT VALIDATORS
+// 5. INPUT VALIDATORS
 // ==========================================
 function validateStudentInput(body: any): { valid: boolean; errors: string[] } {
   const errors: string[] = [];
@@ -359,7 +359,7 @@ function validateStudentInput(body: any): { valid: boolean; errors: string[] } {
     errors.push("Valid 10-digit parent mobile number is required.");
   }
   if (body.feesAmount !== undefined && (typeof body.feesAmount !== "number" || body.feesAmount < 0 || isNaN(body.feesAmount))) {
-    errors.push("Fees amount must be a positive number.");
+    errors.push("Fees amount must be a non-negative number.");
   }
   if (body.feesPlan && !["quarterly", "half-yearly"].includes(body.feesPlan)) {
     errors.push("Fees plan must be either 'quarterly' or 'half-yearly'.");
@@ -374,23 +374,6 @@ function validateBatchInput(body: any): { valid: boolean; errors: string[] } {
   }
   if (!body.name || typeof body.name !== "string" || body.name.trim().length < 2) {
     errors.push("Batch name is required (minimum 2 characters).");
-  }
-  if (body.capacity !== undefined && (typeof body.capacity !== "number" || body.capacity <= 0 || isNaN(body.capacity))) {
-    errors.push("Capacity must be a positive integer.");
-  }
-  return { valid: errors.length === 0, errors };
-}
-
-function validateNoticeInput(body: any): { valid: boolean; errors: string[] } {
-  const errors: string[] = [];
-  if (!body || typeof body !== "object") {
-    return { valid: false, errors: ["Request payload must be a JSON object"] };
-  }
-  if (!body.title || typeof body.title !== "string" || body.title.trim().length < 2) {
-    errors.push("Notice title is required (minimum 2 characters).");
-  }
-  if (!body.body || typeof body.body !== "string" || body.body.trim().length < 3) {
-    errors.push("Notice body text is required (minimum 3 characters).");
   }
   return { valid: errors.length === 0, errors };
 }
@@ -414,24 +397,25 @@ function validateFeePaymentInput(body: any): { valid: boolean; errors: string[] 
   if (!body || typeof body !== "object") {
     return { valid: false, errors: ["Request payload must be a JSON object"] };
   }
-  if (!body.installmentId || typeof body.installmentId !== "string") {
-    errors.push("installmentId is required.");
+  const feeId = body.feeId || body.installmentId;
+  if (!feeId || typeof feeId !== "string") {
+    errors.push("feeId (or installmentId) is required.");
   }
   if (body.amount !== undefined && (typeof body.amount !== "number" || body.amount <= 0 || isNaN(body.amount))) {
-    errors.push("Payment amount must be a positive number.");
+    errors.push("Payment amount must be greater than 0.");
   }
   return { valid: errors.length === 0, errors };
 }
 
 // ==========================================
-// 5. RATE LIMITERS
+// 6. RATE LIMITERS
 // ==========================================
 const generalLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 300,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: "Rate limit exceeded. Too many requests, please try again in 15 minutes." }
+  message: { error: "Rate limit exceeded. Too many requests, please try again in 15 minutes." },
 });
 
 const sensitiveLimiter = rateLimit({
@@ -439,7 +423,7 @@ const sensitiveLimiter = rateLimit({
   max: 30,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: "Too many requests to this sensitive endpoint. Please try again later." }
+  message: { error: "Too many requests to this sensitive endpoint. Please try again later." },
 });
 
 const writeLimiter = rateLimit({
@@ -447,11 +431,25 @@ const writeLimiter = rateLimit({
   max: 60,
   standardHeaders: true,
   legacyHeaders: false,
-  message: { error: "Rate limit exceeded for write operations. Please slow down." }
+  message: { error: "Rate limit exceeded for write operations. Please slow down." },
+});
+
+const MAX_BULK_WHATSAPP_BATCH = 50;
+
+const whatsappLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  validate: { keyGeneratorIpFallback: false },
+  keyGenerator: (req: AuthenticatedRequest) => {
+    return req.instituteId || req.user?.uid || req.ip || "unknown";
+  },
+  message: { error: "WhatsApp rate limit exceeded for your institute. Please wait a minute before sending more alerts." },
 });
 
 // ==========================================
-// 6. AUTHENTICATION MIDDLEWARE
+// 7. AUTHENTICATION & TENANT MIDDLEWARE
 // ==========================================
 export const authenticateFirebaseUser = async (
   req: AuthenticatedRequest,
@@ -467,122 +465,486 @@ export const authenticateFirebaseUser = async (
 
   const token = authHeader.substring(7).trim();
   if (!token) {
-    return res.status(401).json({
-      error: "Unauthorized: Token missing in Bearer header",
-    });
+    return res.status(401).json({ error: "Unauthorized: Token missing in Bearer header" });
   }
 
   try {
     const decodedToken = await adminAuth.verifyIdToken(token);
     req.user = decodedToken;
-    req.instituteId = decodedToken.uid;
+
+    const claimRole = String(decodedToken.role || "").trim().toLowerCase();
+    if (claimRole === "teacher") {
+      req.role = "teacher";
+      req.instituteId = typeof decodedToken.instituteId === "string" ? decodedToken.instituteId : "";
+      if (!req.instituteId) {
+        return res.status(403).json({ error: "Forbidden: Teacher token missing instituteId claim." });
+      }
+      // Load assignedBatches for teacher
+      const teacherDoc = await teachersCol().doc(decodedToken.uid).get();
+      if (!teacherDoc.exists || teacherDoc.data()?.instituteId !== req.instituteId) {
+        return res.status(403).json({ error: "Forbidden: Teacher profile not found or institute mismatch." });
+      }
+      req.assignedBatches = Array.isArray(teacherDoc.data()?.assignedBatches)
+        ? teacherDoc.data()!.assignedBatches
+        : [];
+    } else {
+      // Secondary safety check: even if custom claim is missing (e.g. client-side secondaryAuth creation),
+      // never grant owner access to a UID registered in teachers/{uid}
+      const teacherDoc = await teachersCol().doc(decodedToken.uid).get();
+      if (teacherDoc.exists) {
+        const tData = teacherDoc.data() || {};
+        req.role = "teacher";
+        req.instituteId = typeof tData.instituteId === "string" ? tData.instituteId : "";
+        if (!req.instituteId) {
+          return res.status(403).json({ error: "Forbidden: Teacher profile missing instituteId." });
+        }
+        req.assignedBatches = Array.isArray(tData.assignedBatches) ? tData.assignedBatches : [];
+      } else {
+        req.role = "owner";
+        req.instituteId = decodedToken.uid;
+      }
+    }
+
     next();
   } catch (error: any) {
     console.error("[Auth Middleware] Firebase ID Token verification failed:", error.message);
     return res.status(401).json({
       error: "Unauthorized: Invalid or expired Firebase ID token",
-      details: error.code || error.message,
+      details: error.code || "auth/invalid-token",
+    });
+  }
+};
+
+const requireOwner = (
+  req: AuthenticatedRequest,
+  res: express.Response,
+  next: express.NextFunction
+) => {
+  if (req.role !== "owner") {
+    return res.status(403).json({ error: "Forbidden: This action is restricted to institute owners." });
+  }
+  next();
+};
+
+const requireActiveInstitute = async (
+  req: AuthenticatedRequest,
+  res: express.Response,
+  next: express.NextFunction
+) => {
+  const instituteId = req.instituteId;
+  if (!instituteId) {
+    return res.status(403).json({ error: "Forbidden: Missing institute context." });
+  }
+
+  try {
+    const instSnap = await institutesCol().doc(instituteId).get();
+    if (!instSnap.exists) {
+      return res.status(403).json({
+        error: "Access denied. Institute profile not found.",
+      });
+    }
+
+    const data = instSnap.data() || {};
+    const rawStatus = typeof data.status === "string" ? data.status.trim().toLowerCase() : "";
+
+    if (rawStatus === "suspended") {
+      return res.status(403).json({
+        error: "Institute account is suspended. Please contact support.",
+      });
+    }
+
+    if (
+      rawStatus === "inactive" ||
+      rawStatus === "expired" ||
+      data.isActive === false ||
+      data.subscribed === false ||
+      data.isSubscribed === false
+    ) {
+      return res.status(403).json({
+        error: "Institute subscription is inactive or expired. Please renew to continue.",
+      });
+    }
+
+    next();
+  } catch (err: any) {
+    console.error(`[ActiveInstitute Middleware] Failed to check institute ${instituteId}:`, err.message);
+    return res.status(503).json({
+      error: "Unable to verify institute subscription status. Please try again.",
     });
   }
 };
 
 // ==========================================
-// 7. EXPRESS APP INITIALIZATION
+// 8. EXPRESS APP INITIALIZATION
 // ==========================================
 export async function createExpressApp() {
   const app = express();
-  app.use(express.json());
+  app.set("trust proxy", 1);
+  app.use(express.json({ limit: "1mb" }));
   app.use(generalLimiter);
 
-  // Initialize Gemini AI Client
-  const ai = new GoogleGenAI({
-    apiKey: process.env.GEMINI_API_KEY,
-    httpOptions: {
-      headers: {
-        "User-Agent": "aistudio-build",
-      }
-    }
-  });
-
   // -------------------------------------------------------------
-  // HEALTH CHECK (The ONLY unauthenticated route under /api/*)
+  // HEALTH CHECK (Only unauthenticated /api/* route)
   // -------------------------------------------------------------
   app.get("/api/health", (_req, res) => {
     res.json({
       status: "ok",
       timestamp: new Date().toISOString(),
       service: "ClasSetu Multi-Tenant API",
+      schema: "6-layer-strict",
       auth: "firebase-admin-enforced",
-      persistence: "firestore-isolated"
+      persistence: "firestore-isolated",
     });
   });
 
-  // -------------------------------------------------------------
-  // ATTACH AUTHENTICATION MIDDLEWARE TO EVERY /api/* ROUTE
-  // -------------------------------------------------------------
+  // Enforce Firebase ID Token verification on every remaining /api/* route
   app.use("/api", authenticateFirebaseUser);
 
   // -------------------------------------------------------------
-  // INSTITUTE SETTINGS (Scoped to req.instituteId)
+  // LAYER 1: INSTITUTE PROFILE (institutes/{ownerUid})
+  // Never stores whatsappConfig or accessToken
   // -------------------------------------------------------------
-  app.get("/api/institute/settings", async (req: AuthenticatedRequest, res) => {
+  app.get("/api/institute/settings", requireOwner, async (req: AuthenticatedRequest, res) => {
     const instituteId = req.instituteId!;
     try {
-      const doc = await getInstituteDoc(instituteId).get();
-      if (doc.exists && doc.data()?.settings) {
-        return res.json(doc.data()!.settings);
+      const docSnap = await institutesCol().doc(instituteId).get();
+      if (docSnap.exists) {
+        const data = docSnap.data() || {};
+        return res.json({
+          instituteId,
+          name: data.name || "My Coaching Institute",
+          phone: data.phone || "",
+          status: data.status || "active",
+          billingModel: data.billingModel || "PAY_AS_YOU_GO",
+          isSmsEnabled: data.isSmsEnabled ?? true,
+          isSubscribed: data.isSubscribed ?? true,
+          isWhatsAppEnabled: data.isWhatsAppEnabled ?? true,
+          smsSent: Number(data.smsSent || 0),
+          whatsappSent: Number(data.whatsappSent || 0),
+          createdAt: data.createdAt,
+          updatedAt: data.updatedAt,
+        });
       }
-      const defaultSettings: InstituteSettings = {
-        name: "My Coaching Institute",
-        logo: "🎓",
-        address: "Suite 402, EduTower Building, Knowledge Park",
-        contact: "+91 98765 43210"
-      };
-      await getInstituteDoc(instituteId).set({ settings: defaultSettings }, { merge: true });
-      res.json(defaultSettings);
+      return res.status(403).json({
+        error: "Access denied. Please use an Institute Owner account (teachers should use the Teacher Portal).",
+      });
     } catch (err: any) {
-      console.error(`[Settings GET] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to retrieve institute settings", details: err.message });
+      console.error(`[Settings GET] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to retrieve institute profile" });
     }
   });
 
-  app.put("/api/institute/settings", writeLimiter, async (req: AuthenticatedRequest, res) => {
+  // Enforce active/subscribed institute status on every remaining protected /api/* route
+  app.use("/api", requireActiveInstitute);
+
+  app.put("/api/institute/settings", requireOwner, writeLimiter, async (req: AuthenticatedRequest, res) => {
     const instituteId = req.instituteId!;
-    const { name, logo, address, contact } = req.body;
+    const { name, phone } = req.body || {};
     try {
-      const updatedSettings: InstituteSettings = {
+      // Strictly whitelist allowed fields — never write whatsappConfig or accessToken
+      const updates: Partial<InstituteDoc> = {
+        instituteId,
         name: String(name || "").trim() || "My Coaching Institute",
-        logo: String(logo || "🎓"),
-        address: String(address || "").trim(),
-        contact: String(contact || "").trim()
+        phone: String(phone || "").trim(),
+        updatedAt: new Date().toISOString(),
       };
-      await getInstituteDoc(instituteId).set({ settings: updatedSettings, updatedAt: new Date().toISOString() }, { merge: true });
-      res.json({ success: true, settings: updatedSettings });
+      await institutesCol().doc(instituteId).set(updates, { merge: true });
+      res.json({ success: true, settings: updates });
     } catch (err: any) {
-      console.error(`[Settings PUT] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to update settings", details: err.message });
+      console.error(`[Settings PUT] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to update institute settings" });
     }
   });
 
   // -------------------------------------------------------------
-  // STUDENTS (Scoped to req.instituteId)
+  // LAYER 2: BATCHES (batches/{batchId})
+  // -------------------------------------------------------------
+  app.get("/api/batches", async (req: AuthenticatedRequest, res) => {
+    const instituteId = req.instituteId!;
+    try {
+      let queryRef: FirebaseFirestore.Query = batchesCol().where("instituteId", "==", instituteId);
+      const snapshot = await queryRef.get();
+      let batches: BatchDoc[] = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<BatchDoc, "id">),
+      }));
+      if (req.role === "teacher") {
+        const allowed = new Set(req.assignedBatches || []);
+        batches = batches.filter((b) => b.id && allowed.has(b.id));
+      }
+      res.json(batches);
+    } catch (err: any) {
+      console.error(`[Batches GET] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to fetch batches" });
+    }
+  });
+
+  app.post("/api/batches", requireOwner, writeLimiter, async (req: AuthenticatedRequest, res) => {
+    const instituteId = req.instituteId!;
+    const validation = validateBatchInput(req.body);
+    if (!validation.valid) {
+      return res.status(400).json({ error: "Validation failed", details: validation.errors });
+    }
+    try {
+      // Never accept document IDs from client requests — always generate unique server-side auto-ID and use .create()
+      const batchRef = batchesCol().doc();
+      const batchId = batchRef.id;
+      const timings =
+        typeof req.body.timings === "string" && req.body.timings.trim()
+          ? req.body.timings.trim()
+          : `${req.body.startTime || "07:00 AM"} - ${req.body.endTime || "08:30 AM"}`;
+
+      const newBatch: BatchDoc = {
+        instituteId,
+        name: req.body.name.trim(),
+        timings,
+        createdAt: new Date().toISOString(),
+      };
+      await batchRef.create(newBatch);
+      res.status(201).json({ id: batchId, ...newBatch });
+    } catch (err: any) {
+      console.error(`[Batch POST] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to create batch" });
+    }
+  });
+
+  app.put("/api/batches/:id", requireOwner, writeLimiter, async (req: AuthenticatedRequest, res) => {
+    const instituteId = req.instituteId!;
+    const batchId = req.params.id;
+    const validation = validateBatchInput(req.body);
+    if (!validation.valid) {
+      return res.status(400).json({ error: "Validation failed", details: validation.errors });
+    }
+    try {
+      const docRef = batchesCol().doc(batchId);
+      const docSnap = await docRef.get();
+      if (!docSnap.exists || docSnap.data()?.instituteId !== instituteId) {
+        return res.status(404).json({ error: `Batch ${batchId} not found in this institute` });
+      }
+      const timings =
+        typeof req.body.timings === "string" && req.body.timings.trim()
+          ? req.body.timings.trim()
+          : `${req.body.startTime || "07:00 AM"} - ${req.body.endTime || "08:30 AM"}`;
+      const updates = {
+        name: req.body.name.trim(),
+        timings,
+      };
+      await docRef.update(updates);
+      res.json({ id: batchId, ...docSnap.data(), ...updates });
+    } catch (err: any) {
+      console.error(`[Batch PUT] Error for ${instituteId}/${batchId}:`, err.message);
+      res.status(500).json({ error: "Failed to update batch" });
+    }
+  });
+
+  app.delete("/api/batches/:id", requireOwner, writeLimiter, async (req: AuthenticatedRequest, res) => {
+    const instituteId = req.instituteId!;
+    const batchId = req.params.id;
+    try {
+      const docRef = batchesCol().doc(batchId);
+      const docSnap = await docRef.get();
+      if (!docSnap.exists || docSnap.data()?.instituteId !== instituteId) {
+        return res.status(404).json({ error: `Batch ${batchId} not found in this institute` });
+      }
+      await docRef.delete();
+
+      const studentsInBatch = await studentsCol()
+        .where("instituteId", "==", instituteId)
+        .where("batchId", "==", batchId)
+        .get();
+      if (!studentsInBatch.empty) {
+        const bw = firestore.batch();
+        studentsInBatch.docs.forEach((d) => bw.update(d.ref, { batchId: null }));
+        await bw.commit();
+      }
+      res.json({ success: true, message: `Batch ${batchId} deleted and students unassigned` });
+    } catch (err: any) {
+      console.error(`[Batch DELETE] Error for ${instituteId}/${batchId}:`, err.message);
+      res.status(500).json({ error: "Failed to delete batch" });
+    }
+  });
+
+  // -------------------------------------------------------------
+  // LAYER 3: TEACHERS (teachers/{teacherUid}) — Admin SDK Auth UID, NO password field
+  // -------------------------------------------------------------
+  app.get("/api/teachers", requireOwner, async (req: AuthenticatedRequest, res) => {
+    const instituteId = req.instituteId!;
+    try {
+      const snap = await teachersCol().where("instituteId", "==", instituteId).get();
+      const teachers: TeacherDoc[] = snap.docs.map((d) => {
+        const data = d.data();
+        return {
+          id: d.id,
+          instituteId: data.instituteId,
+          name: data.name || "",
+          email: data.email || "",
+          assignedBatches: Array.isArray(data.assignedBatches) ? data.assignedBatches : [],
+          createdAt: data.createdAt || "",
+        };
+      });
+      res.json(teachers);
+    } catch (err: any) {
+      console.error(`[Teachers GET] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to fetch teachers" });
+    }
+  });
+
+  app.post("/api/teachers", requireOwner, sensitiveLimiter, async (req: AuthenticatedRequest, res) => {
+    const instituteId = req.instituteId!;
+    const rawName = String(req.body?.name || "").trim();
+    const rawEmail = String(req.body?.email || "").trim().toLowerCase();
+    const assignedBatches = Array.isArray(req.body?.assignedBatches)
+      ? req.body.assignedBatches.filter((b: unknown): b is string => typeof b === "string" && b.trim().length > 0)
+      : [];
+
+    if (rawName.length < 2) {
+      return res.status(400).json({ error: "Teacher name is required (minimum 2 characters)." });
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail)) {
+      return res.status(400).json({ error: "A valid teacher email address is required." });
+    }
+
+    let createdUserUid: string | null = null;
+    try {
+      // Never accept or store an admin-supplied plaintext password.
+      // Create Auth user with an unexposed cryptographically random password; teacher sets real password via reset email.
+      const randomPassword = crypto.randomBytes(24).toString("base64url");
+      const userRecord = await adminAuth.createUser({
+        email: rawEmail,
+        password: randomPassword,
+        displayName: rawName,
+      });
+      createdUserUid = userRecord.uid;
+
+      await adminAuth.setCustomUserClaims(userRecord.uid, {
+        role: "teacher",
+        instituteId,
+      });
+
+      const teacherDoc: TeacherDoc & { role: "teacher" } = {
+        instituteId,
+        name: rawName,
+        email: rawEmail,
+        role: "teacher",
+        assignedBatches,
+        createdAt: new Date().toISOString(),
+      };
+
+      // Document ID is strictly the Firebase Auth UID; use .create() so existing docs cannot be overwritten
+      await teachersCol().doc(userRecord.uid).create(teacherDoc);
+
+      res.status(201).json({
+        success: true,
+        teacher: { id: userRecord.uid, ...teacherDoc },
+        message: "Teacher account created with Auth UID and custom claims. Send password reset email so the teacher can set their password.",
+      });
+    } catch (err: any) {
+      if (createdUserUid) {
+        await adminAuth.deleteUser(createdUserUid).catch((cleanupErr) => {
+          console.error(`[Teachers POST] Failed to roll back Auth user ${createdUserUid}:`, cleanupErr.message);
+        });
+      }
+      console.error(`[Teachers POST] Error for ${instituteId}:`, err.code || err.message);
+      if (err.code === "auth/email-already-exists") {
+        return res.status(409).json({ error: "This email address is already registered in Firebase Authentication." });
+      }
+      res.status(500).json({ error: err.message || "Failed to create teacher account" });
+    }
+  });
+
+  app.put("/api/teachers/:id", requireOwner, writeLimiter, async (req: AuthenticatedRequest, res) => {
+    const instituteId = req.instituteId!;
+    const teacherUid = req.params.id;
+    try {
+      const docRef = teachersCol().doc(teacherUid);
+      const docSnap = await docRef.get();
+      if (!docSnap.exists || docSnap.data()?.instituteId !== instituteId) {
+        return res.status(404).json({ error: `Teacher ${teacherUid} not found in this institute` });
+      }
+
+      const updates: Partial<TeacherDoc> = {};
+      if (typeof req.body?.name === "string" && req.body.name.trim().length >= 2) {
+        updates.name = req.body.name.trim();
+      }
+      if (Array.isArray(req.body?.assignedBatches)) {
+        updates.assignedBatches = req.body.assignedBatches.filter(
+          (b: unknown): b is string => typeof b === "string" && b.trim().length > 0
+        );
+      }
+
+      if (Object.keys(updates).length === 0) {
+        return res.status(400).json({ error: "No valid fields to update." });
+      }
+
+      await docRef.update(updates);
+      const updated = docSnap.data()!;
+      res.json({
+        success: true,
+        teacher: {
+          id: teacherUid,
+          instituteId: updated.instituteId,
+          name: updates.name ?? updated.name,
+          email: updated.email,
+          assignedBatches: updates.assignedBatches ?? updated.assignedBatches ?? [],
+          createdAt: updated.createdAt,
+        },
+      });
+    } catch (err: any) {
+      console.error(`[Teachers PUT] Error for ${instituteId}/${teacherUid}:`, err.message);
+      res.status(500).json({ error: "Failed to update teacher" });
+    }
+  });
+
+  app.delete("/api/teachers/:id", requireOwner, sensitiveLimiter, async (req: AuthenticatedRequest, res) => {
+    const instituteId = req.instituteId!;
+    const teacherUid = req.params.id;
+    try {
+      const docRef = teachersCol().doc(teacherUid);
+      const docSnap = await docRef.get();
+      if (!docSnap.exists || docSnap.data()?.instituteId !== instituteId) {
+        return res.status(404).json({ error: `Teacher ${teacherUid} not found in this institute` });
+      }
+
+      await docRef.delete();
+      try {
+        await adminAuth.deleteUser(teacherUid);
+      } catch (authErr: any) {
+        if (authErr.code !== "auth/user-not-found") {
+          console.warn(`[Teachers DELETE] Could not delete Auth user ${teacherUid}:`, authErr.message);
+        }
+      }
+      res.json({ success: true, message: "Teacher account and Auth record removed." });
+    } catch (err: any) {
+      console.error(`[Teachers DELETE] Error for ${instituteId}/${teacherUid}:`, err.message);
+      res.status(500).json({ error: "Failed to delete teacher" });
+    }
+  });
+
+  // -------------------------------------------------------------
+  // LAYER 4: STUDENTS (students/{studentId})
   // -------------------------------------------------------------
   app.get("/api/students", async (req: AuthenticatedRequest, res) => {
     const instituteId = req.instituteId!;
     try {
-      const snapshot = await getStudentsCol(instituteId).get();
-      const students: Student[] = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...(doc.data() as Omit<Student, "id">)
+      let queryRef: FirebaseFirestore.Query = studentsCol().where("instituteId", "==", instituteId);
+      if (req.role === "teacher") {
+        const assigned = req.assignedBatches || [];
+        if (assigned.length === 0) return res.json([]);
+        queryRef = queryRef.where("batchId", "in", assigned.slice(0, 30));
+      }
+      const snapshot = await queryRef.get();
+      const students: StudentDoc[] = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<StudentDoc, "id">),
       }));
       res.json(students);
     } catch (err: any) {
-      console.error(`[Students GET] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to fetch students", details: err.message });
+      console.error(`[Students GET] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to fetch students" });
     }
   });
 
-  app.post("/api/students", writeLimiter, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/students", requireOwner, writeLimiter, async (req: AuthenticatedRequest, res) => {
     const instituteId = req.instituteId!;
     const validation = validateStudentInput(req.body);
     if (!validation.valid) {
@@ -590,67 +952,69 @@ export async function createExpressApp() {
     }
 
     try {
-      const studentId = req.body.id || generateId("STD");
+      // Never accept document IDs from client requests — always generate unique server-side auto-ID and use .create()
+      const studentRef = studentsCol().doc();
+      const studentId = studentRef.id;
       const feesAmount = Number(req.body.feesAmount || 0);
       const feesPlan: "quarterly" | "half-yearly" = req.body.feesPlan === "half-yearly" ? "half-yearly" : "quarterly";
       const admissionDate = req.body.admissionDate || new Date().toISOString().split("T")[0];
 
-      const newStudent: Student = {
-        id: studentId,
+      const existingCountSnap = await studentsCol().where("instituteId", "==", instituteId).get();
+      const serialNo = req.body.serialNo ?? existingCountSnap.size + 1;
+
+      const newStudent: StudentDoc = {
+        instituteId,
+        batchId: req.body.batchId || null,
+        serialNo,
         name: req.body.name.trim(),
-        parentName: (req.body.parentName || "").trim(),
-        parentMobile: req.body.parentMobile.trim(),
-        alternateMobile: (req.body.alternateMobile || "").trim(),
-        class: req.body.class || req.body.grade || "Grade 10",
-        schoolName: (req.body.schoolName || "").trim(),
-        schoolTiming: (req.body.schoolTiming || "").trim(),
-        preferredTuitionTiming: (req.body.preferredTuitionTiming || "").trim(),
-        reasonForPreferredTiming: (req.body.reasonForPreferredTiming || "").trim(),
-        subjects: Array.isArray(req.body.subjects) ? req.body.subjects : [],
-        admissionDate,
+        parentMobile: String(req.body.parentMobile).trim(),
+        status: "active",
+        parentName: String(req.body.parentName || "").trim(),
+        grade: String(req.body.class || req.body.grade || "Grade 10"),
+        schoolName: String(req.body.schoolName || "").trim(),
         feesAmount,
         feesPlan,
-        batchId: req.body.batchId || null,
-        status: "active",
-        instituteId,
+        admissionDate,
         createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
+        updatedAt: new Date().toISOString(),
       };
 
-      await getStudentsCol(instituteId).doc(studentId).set(newStudent);
+      await studentRef.create(newStudent);
 
-      // Generate Fee Installments for this student
       if (feesAmount > 0) {
         const dueDates = calculateInstallmentDueDates(admissionDate, feesPlan);
         const count = dueDates.length;
-        const instAmount = Math.round(feesAmount / count);
-        const batchWrite = firestore.batch();
-
-        for (let i = 0; i < count; i++) {
-          const instId = generateId("INST");
-          const installment: FeeInstallment = {
-            id: instId,
-            studentId,
-            installmentNumber: i + 1,
-            amount: instAmount,
-            dueDate: dueDates[i],
-            status: "Unpaid",
-            paidAmount: 0
-          };
-          const ref = getInstallmentsCol(instituteId).doc(instId);
-          batchWrite.set(ref, installment);
+        const baseAmount = Math.floor(feesAmount / count);
+        const remainder = feesAmount - baseAmount * count;
+        if (feesAmount > 0) {
+          const bw = firestore.batch();
+          for (let i = 0; i < count; i++) {
+            const instAmount = i === count - 1 ? baseAmount + remainder : baseAmount;
+            if (instAmount <= 0) continue;
+            const feeRef = feesCol().doc();
+            const feeDoc: FeeDoc = {
+              instituteId,
+              studentId,
+              amount: instAmount,
+              status: "Unpaid",
+              dueDate: dueDates[i],
+              paidAmount: 0,
+              installmentNumber: i + 1,
+            };
+            bw.create(feeRef, feeDoc);
+          }
+          await bw.commit();
         }
-        await batchWrite.commit();
       }
 
-      res.status(201).json(newStudent);
+      res.status(201).json({ id: studentId, ...newStudent });
     } catch (err: any) {
-      console.error(`[Student POST] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to create student", details: err.message });
+      console.error(`[Student POST] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to create student" });
     }
   });
 
-  app.put("/api/students/:id", writeLimiter, async (req: AuthenticatedRequest, res) => {
+  app.put("/api/students/:id", requireOwner, writeLimiter, async (req: AuthenticatedRequest, res) => {
     const instituteId = req.instituteId!;
     const studentId = req.params.id;
     const validation = validateStudentInput(req.body);
@@ -659,183 +1023,82 @@ export async function createExpressApp() {
     }
 
     try {
-      const docRef = getStudentsCol(instituteId).doc(studentId);
+      const docRef = studentsCol().doc(studentId);
       const docSnap = await docRef.get();
-      if (!docSnap.exists) {
+      if (!docSnap.exists || docSnap.data()?.instituteId !== instituteId) {
         return res.status(404).json({ error: `Student ${studentId} not found in this institute` });
       }
 
-      const updates: Partial<Student> = {
+      const updates: Partial<StudentDoc> = {
         name: req.body.name.trim(),
-        parentName: (req.body.parentName || "").trim(),
-        parentMobile: req.body.parentMobile.trim(),
-        alternateMobile: (req.body.alternateMobile || "").trim(),
-        class: req.body.class || req.body.grade || "Grade 10",
-        schoolName: (req.body.schoolName || "").trim(),
-        schoolTiming: (req.body.schoolTiming || "").trim(),
-        preferredTuitionTiming: (req.body.preferredTuitionTiming || "").trim(),
-        reasonForPreferredTiming: (req.body.reasonForPreferredTiming || "").trim(),
-        subjects: Array.isArray(req.body.subjects) ? req.body.subjects : [],
-        feesAmount: Number(req.body.feesAmount || 0),
-        feesPlan: req.body.feesPlan === "half-yearly" ? "half-yearly" : "quarterly",
+        parentMobile: String(req.body.parentMobile).trim(),
+        parentName: String(req.body.parentName || "").trim(),
+        grade: String(req.body.class || req.body.grade || "Grade 10"),
+        schoolName: String(req.body.schoolName || "").trim(),
         batchId: req.body.batchId !== undefined ? req.body.batchId : null,
         status: req.body.status || "active",
-        updatedAt: new Date().toISOString()
+        updatedAt: new Date().toISOString(),
       };
 
       await docRef.update(updates);
       res.json({ id: studentId, ...docSnap.data(), ...updates });
     } catch (err: any) {
-      console.error(`[Student PUT] Error for ${instituteId}/${studentId}:`, err);
-      res.status(500).json({ error: "Failed to update student", details: err.message });
+      console.error(`[Student PUT] Error for ${instituteId}/${studentId}:`, err.message);
+      res.status(500).json({ error: "Failed to update student" });
     }
   });
 
-  app.delete("/api/students/:id", writeLimiter, async (req: AuthenticatedRequest, res) => {
+  app.delete("/api/students/:id", requireOwner, writeLimiter, async (req: AuthenticatedRequest, res) => {
     const instituteId = req.instituteId!;
     const studentId = req.params.id;
-
     try {
-      const docRef = getStudentsCol(instituteId).doc(studentId);
+      const docRef = studentsCol().doc(studentId);
       const docSnap = await docRef.get();
-      if (!docSnap.exists) {
+      if (!docSnap.exists || docSnap.data()?.instituteId !== instituteId) {
         return res.status(404).json({ error: `Student ${studentId} not found in this institute` });
       }
 
       await docRef.delete();
 
-      // Clean up installments for deleted student
-      const instSnap = await getInstallmentsCol(instituteId).where("studentId", "==", studentId).get();
-      const batchWrite = firestore.batch();
-      instSnap.docs.forEach(d => batchWrite.delete(d.ref));
-      await batchWrite.commit();
-
-      res.json({ success: true, message: `Student ${studentId} and associated records deleted` });
-    } catch (err: any) {
-      console.error(`[Student DELETE] Error for ${instituteId}/${studentId}:`, err);
-      res.status(500).json({ error: "Failed to delete student", details: err.message });
-    }
-  });
-
-  // -------------------------------------------------------------
-  // BATCHES (Scoped to req.instituteId)
-  // -------------------------------------------------------------
-  app.get("/api/batches", async (req: AuthenticatedRequest, res) => {
-    const instituteId = req.instituteId!;
-    try {
-      const snapshot = await getBatchesCol(instituteId).get();
-      const batches: Batch[] = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...(doc.data() as Omit<Batch, "id">)
-      }));
-      res.json(batches);
-    } catch (err: any) {
-      console.error(`[Batches GET] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to fetch batches", details: err.message });
-    }
-  });
-
-  app.post("/api/batches", writeLimiter, async (req: AuthenticatedRequest, res) => {
-    const instituteId = req.instituteId!;
-    const validation = validateBatchInput(req.body);
-    if (!validation.valid) {
-      return res.status(400).json({ error: "Validation failed", details: validation.errors });
-    }
-
-    try {
-      const batchId = req.body.id || generateId("BTCH");
-      const newBatch: Batch = {
-        id: batchId,
-        name: req.body.name.trim(),
-        startTime: req.body.startTime || "07:00 AM",
-        endTime: req.body.endTime || "08:30 AM",
-        capacity: Number(req.body.capacity) || 15,
-        days: Array.isArray(req.body.days) ? req.body.days : ["Mon", "Wed", "Fri"],
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString()
-      };
-
-      await getBatchesCol(instituteId).doc(batchId).set(newBatch);
-      res.status(201).json(newBatch);
-    } catch (err: any) {
-      console.error(`[Batch POST] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to create batch", details: err.message });
-    }
-  });
-
-  app.put("/api/batches/:id", writeLimiter, async (req: AuthenticatedRequest, res) => {
-    const instituteId = req.instituteId!;
-    const batchId = req.params.id;
-    const validation = validateBatchInput(req.body);
-    if (!validation.valid) {
-      return res.status(400).json({ error: "Validation failed", details: validation.errors });
-    }
-
-    try {
-      const docRef = getBatchesCol(instituteId).doc(batchId);
-      const docSnap = await docRef.get();
-      if (!docSnap.exists) {
-        return res.status(404).json({ error: `Batch ${batchId} not found in this institute` });
+      const feeSnap = await feesCol()
+        .where("instituteId", "==", instituteId)
+        .where("studentId", "==", studentId)
+        .get();
+      if (!feeSnap.empty) {
+        const bw = firestore.batch();
+        feeSnap.docs.forEach((d) => bw.delete(d.ref));
+        await bw.commit();
       }
 
-      const updates: Partial<Batch> = {
-        name: req.body.name.trim(),
-        startTime: req.body.startTime || "07:00 AM",
-        endTime: req.body.endTime || "08:30 AM",
-        capacity: Number(req.body.capacity) || 15,
-        days: Array.isArray(req.body.days) ? req.body.days : ["Mon", "Wed", "Fri"],
-        updatedAt: new Date().toISOString()
-      };
-
-      await docRef.update(updates);
-      res.json({ id: batchId, ...docSnap.data(), ...updates });
+      res.json({ success: true, message: `Student ${studentId} and associated fees deleted` });
     } catch (err: any) {
-      console.error(`[Batch PUT] Error for ${instituteId}/${batchId}:`, err);
-      res.status(500).json({ error: "Failed to update batch", details: err.message });
-    }
-  });
-
-  app.delete("/api/batches/:id", writeLimiter, async (req: AuthenticatedRequest, res) => {
-    const instituteId = req.instituteId!;
-    const batchId = req.params.id;
-
-    try {
-      const docRef = getBatchesCol(instituteId).doc(batchId);
-      const docSnap = await docRef.get();
-      if (!docSnap.exists) {
-        return res.status(404).json({ error: `Batch ${batchId} not found in this institute` });
-      }
-
-      await docRef.delete();
-
-      // Unassign students from this batch
-      const studentsInBatch = await getStudentsCol(instituteId).where("batchId", "==", batchId).get();
-      const batchWrite = firestore.batch();
-      studentsInBatch.docs.forEach(d => batchWrite.update(d.ref, { batchId: null }));
-      await batchWrite.commit();
-
-      res.json({ success: true, message: `Batch ${batchId} deleted and students unassigned` });
-    } catch (err: any) {
-      console.error(`[Batch DELETE] Error for ${instituteId}/${batchId}:`, err);
-      res.status(500).json({ error: "Failed to delete batch", details: err.message });
+      console.error(`[Student DELETE] Error for ${instituteId}/${studentId}:`, err.message);
+      res.status(500).json({ error: "Failed to delete student" });
     }
   });
 
   // -------------------------------------------------------------
-  // ATTENDANCE & WHATSAPP ABSENTEE ALERTS (Scoped to req.instituteId)
+  // LAYER 5: ATTENDANCE (attendance/{recordId})
+  // Status strictly 'Present' | 'Absent' | 'Late'
   // -------------------------------------------------------------
   app.get("/api/attendance", async (req: AuthenticatedRequest, res) => {
     const instituteId = req.instituteId!;
     try {
-      const snapshot = await getAttendanceCol(instituteId).get();
-      const records: AttendanceRecord[] = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...(doc.data() as Omit<AttendanceRecord, "id">)
+      let queryRef: FirebaseFirestore.Query = attendanceCol().where("instituteId", "==", instituteId);
+      if (req.role === "teacher") {
+        const assigned = req.assignedBatches || [];
+        if (assigned.length === 0) return res.json([]);
+        queryRef = queryRef.where("batchId", "in", assigned.slice(0, 30));
+      }
+      const snapshot = await queryRef.get();
+      const records: AttendanceDoc[] = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<AttendanceDoc, "id">),
       }));
       res.json(records);
     } catch (err: any) {
-      console.error(`[Attendance GET] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to fetch attendance records", details: err.message });
+      console.error(`[Attendance GET] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to fetch attendance records" });
     }
   });
 
@@ -849,557 +1112,733 @@ export async function createExpressApp() {
     const { date, records } = req.body;
 
     try {
-      const batchWrite = firestore.batch();
-      const absentStudentsToAlert: { studentId: string; status: string }[] = [];
+      const bw = firestore.batch();
+      const absentStudents: StudentDoc[] = [];
+      let savedCount = 0;
 
       for (const rec of records) {
-        const docId = `${date}_${rec.studentId}`;
-        const ref = getAttendanceCol(instituteId).doc(docId);
-        batchWrite.set(ref, {
-          date,
-          studentId: rec.studentId,
-          status: rec.status,
-          markedAt: new Date().toISOString()
-        });
+        const normalizedStatus = normalizeAttendanceStatus(rec?.status);
+        if (!rec?.studentId || !normalizedStatus) continue;
 
-        if (rec.status === "Absent") {
-          absentStudentsToAlert.push(rec);
+        // Fetch authoritative student doc from Firestore and verify institute ownership
+        const student = await getScopedStudent(instituteId, rec.studentId);
+        if (!student || !student.id || student.instituteId !== instituteId) continue;
+
+        // Never trust client-supplied batchId — strictly use the student's Firestore batchId
+        const authoritativeBatchId = typeof student.batchId === "string" ? student.batchId.trim() : "";
+        if (req.role === "teacher") {
+          const assigned = req.assignedBatches || [];
+          if (!authoritativeBatchId || !assigned.includes(authoritativeBatchId)) {
+            continue;
+          }
+        }
+
+        const recordId = `${instituteId}_${date}_${student.id}`;
+        const attendanceDoc: AttendanceDoc = {
+          instituteId,
+          batchId: authoritativeBatchId,
+          studentId: student.id,
+          date,
+          status: normalizedStatus,
+        };
+        bw.set(attendanceCol().doc(recordId), attendanceDoc);
+        savedCount++;
+
+        if (normalizedStatus === "Absent") {
+          absentStudents.push(student);
         }
       }
-      await batchWrite.commit();
 
-      // Dispatch automated WhatsApp alerts for absent students
+      await bw.commit();
+
+      // Dispatch WhatsApp alerts strictly to Firestore-stored parentMobile for Absent students
       const dispatchedLogs: NotificationLog[] = [];
-      for (const abs of absentStudentsToAlert) {
-        const studentDoc = await getStudentsCol(instituteId).doc(abs.studentId).get();
-        if (studentDoc.exists) {
-          const sData = studentDoc.data() as Student;
-          const mobile = sData.parentMobile || sData.alternateMobile;
-          if (mobile) {
-            const msgText = `Absence Alert: Dear ${sData.parentName || "Parent"}, ${sData.name} was marked ABSENT today (${date}). Please contact institute management if unexpected.`;
-            const waRes = await sendMetaWhatsAppMessage(mobile, {
-              type: "template",
-              templateName: "hello_world",
-              languageCode: "en_US"
-            });
+      for (const student of absentStudents) {
+        const mobile = student.parentMobile;
+        if (!mobile || !student.id) continue;
+        const msgText = `Absence Alert: Dear ${student.parentName || "Parent"}, ${student.name} was marked ABSENT today (${date}). Please contact institute management if unexpected.`;
+        const waRes = await sendMetaWhatsAppMessage(mobile, {
+          type: "template",
+          templateName: getWhatsAppEnvConfig().defaultTemplate,
+          languageCode: getWhatsAppEnvConfig().languageCode,
+        });
 
-            const logId = generateId("LOG");
-            const logEntry: NotificationLog = {
-              id: logId,
-              studentId: sData.id,
-              type: "absent_alert",
-              recipientMobile: mobile,
-              text: msgText,
-              sentAt: new Date().toISOString(),
-              status: waRes.success ? "Sent" : "Failed",
-              medium: "WhatsApp"
-            };
-            await getLogsCol(instituteId).doc(logId).set(logEntry);
-            dispatchedLogs.push(logEntry);
-          }
+        dispatchedLogs.push({
+          id: generateId("LOG"),
+          studentId: student.id,
+          type: "absent_alert",
+          recipientMobile: maskMobile(mobile),
+          text: msgText,
+          sentAt: new Date().toISOString(),
+          status: waRes.success ? "Sent" : "Failed",
+          medium: "WhatsApp",
+        });
+      }
+
+      if (dispatchedLogs.length > 0) {
+        const sentCount = dispatchedLogs.filter((l) => l.status === "Sent").length;
+        if (sentCount > 0) {
+          await institutesCol().doc(instituteId).set(
+            { whatsappSent: FieldValue.increment(sentCount), updatedAt: new Date().toISOString() },
+            { merge: true }
+          );
         }
       }
 
       res.json({
         success: true,
-        message: `Marked attendance for ${records.length} students.`,
-        absentCount: absentStudentsToAlert.length,
-        dispatchedLogs
+        message: `Marked attendance for ${savedCount} students.`,
+        absentCount: absentStudents.length,
+        dispatchedLogs,
       });
     } catch (err: any) {
-      console.error(`[Attendance Mark POST] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to mark attendance", details: err.message });
+      console.error(`[Attendance Mark POST] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to mark attendance" });
     }
   });
 
-  app.post("/api/absent/send-whatsapp", writeLimiter, async (req: AuthenticatedRequest, res) => {
+  // -------------------------------------------------------------
+  // SECURED WHATSAPP ENDPOINTS (NO client-supplied parentMobile!)
+  // Fetches student doc server-side scoped strictly to instituteId
+  // -------------------------------------------------------------
+  app.post("/api/absent/send-whatsapp", whatsappLimiter, async (req: AuthenticatedRequest, res) => {
     const instituteId = req.instituteId!;
-    const { studentId, studentName, parentName, parentMobile, date, customMessage, instituteName } = req.body;
+    const { studentId, date, customMessage } = req.body || {};
 
-    if (!parentMobile) {
-      return res.status(400).json({ error: "Parent mobile is required" });
+    if (!studentId || typeof studentId !== "string") {
+      return res.status(400).json({ error: "studentId is required. Client-supplied phone numbers are not accepted." });
     }
 
     try {
-      const message = customMessage || `Absence Alert: Dear ${parentName || "Parent"}, ${studentName} was marked ABSENT on ${date} at ${instituteName || "ClasSetu"}.`;
+      const student = await getScopedStudent(instituteId, studentId);
+      if (!student || !student.id) {
+        return res.status(404).json({ error: "Student not found in your institute." });
+      }
+
+      if (req.role === "teacher" && (!student.batchId || !(req.assignedBatches || []).includes(student.batchId))) {
+        return res.status(403).json({ error: "Forbidden: Student is not in your assigned batches." });
+      }
+
+      const parentMobile = student.parentMobile;
+      if (!parentMobile) {
+        return res.status(400).json({ error: "No parentMobile stored for this student in Firestore." });
+      }
+
+      const instSnap = await institutesCol().doc(instituteId).get();
+      const instName = String(instSnap.data()?.name || "ClasSetu");
+      const targetDate = typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date)
+        ? date
+        : new Date().toISOString().split("T")[0];
+
+      const message =
+        typeof customMessage === "string" && customMessage.trim()
+          ? customMessage.trim()
+          : `Absence Alert: Dear ${student.parentName || "Parent"}, ${student.name} was marked ABSENT on ${targetDate} at ${instName}.`;
+
+      const cfg = getWhatsAppEnvConfig();
       const waRes = await sendMetaWhatsAppMessage(parentMobile, {
         type: "template",
-        templateName: "hello_world",
-        languageCode: "en_US"
+        templateName: cfg.defaultTemplate,
+        languageCode: cfg.languageCode,
       });
 
-      const logId = generateId("LOG");
+      if (waRes.success) {
+        await institutesCol().doc(instituteId).set(
+          { whatsappSent: FieldValue.increment(1), updatedAt: new Date().toISOString() },
+          { merge: true }
+        );
+      }
+
       const logEntry: NotificationLog = {
-        id: logId,
-        studentId: studentId || "UNKNOWN",
+        id: generateId("LOG"),
+        studentId: student.id,
         type: "absent_alert",
-        recipientMobile: parentMobile,
+        recipientMobile: maskMobile(parentMobile),
         text: message,
         sentAt: new Date().toISOString(),
         status: waRes.success ? "Sent" : "Failed",
-        medium: "WhatsApp"
+        medium: "WhatsApp",
       };
-
-      await getLogsCol(instituteId).doc(logId).set(logEntry);
 
       res.json({
         success: waRes.success,
         messageId: waRes.messageId,
         log: logEntry,
-        error: waRes.error
+        error: waRes.error,
       });
     } catch (err: any) {
-      console.error(`[Absent WhatsApp POST] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to send absent alert", details: err.message });
+      console.error(`[Absent WhatsApp POST] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to send absent alert" });
     }
   });
 
-  app.post("/api/absent/bulk-whatsapp", writeLimiter, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/absent/bulk-whatsapp", whatsappLimiter, async (req: AuthenticatedRequest, res) => {
     const instituteId = req.instituteId!;
-    const { records, instituteName } = req.body;
+    const rawStudentIds: unknown[] = Array.isArray(req.body?.studentIds)
+      ? req.body.studentIds
+      : Array.isArray(req.body?.records)
+      ? req.body.records.map((r: any) => r?.studentId)
+      : [];
 
-    if (!Array.isArray(records) || records.length === 0) {
-      return res.status(400).json({ error: "Records array is required" });
+    const studentIds = [...new Set(rawStudentIds.filter((id): id is string => typeof id === "string" && id.trim().length > 0))];
+    if (studentIds.length === 0) {
+      return res.status(400).json({ error: "studentIds array (or records with studentId) is required. Client-supplied phone numbers are not accepted." });
+    }
+    if (studentIds.length > MAX_BULK_WHATSAPP_BATCH) {
+      return res.status(400).json({
+        error: `Bulk WhatsApp batch limit exceeded. Maximum ${MAX_BULK_WHATSAPP_BATCH} students per request.`,
+      });
+    }
+
+    const customMessageMap = new Map<string, string>();
+    if (Array.isArray(req.body?.records)) {
+      for (const r of req.body.records) {
+        if (typeof r?.studentId === "string" && typeof r?.customMessage === "string" && r.customMessage.trim()) {
+          customMessageMap.set(r.studentId, r.customMessage.trim());
+        }
+      }
     }
 
     try {
+      const instSnap = await institutesCol().doc(instituteId).get();
+      const instName = String(instSnap.data()?.name || "ClasSetu");
+      const targetDate = typeof req.body?.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date)
+        ? req.body.date
+        : new Date().toISOString().split("T")[0];
+      const cfg = getWhatsAppEnvConfig();
+
       const results: NotificationLog[] = [];
-      for (const item of records) {
-        if (!item.parentMobile) continue;
-        const msg = item.customMessage || `Absence Alert: Dear ${item.parentName || "Parent"}, ${item.studentName} was marked ABSENT on ${item.date} at ${instituteName || "ClasSetu"}.`;
-        const waRes = await sendMetaWhatsAppMessage(item.parentMobile, {
+      let sentCount = 0;
+
+      for (const sid of studentIds) {
+        const student = await getScopedStudent(instituteId, sid);
+        if (!student || !student.id || !student.parentMobile) continue;
+        if (req.role === "teacher" && (!student.batchId || !(req.assignedBatches || []).includes(student.batchId))) {
+          continue;
+        }
+
+        const msg =
+          customMessageMap.get(student.id) ||
+          `Absence Alert: Dear ${student.parentName || "Parent"}, ${student.name} was marked ABSENT on ${targetDate} at ${instName}.`;
+
+        const waRes = await sendMetaWhatsAppMessage(student.parentMobile, {
           type: "template",
-          templateName: "hello_world",
-          languageCode: "en_US"
+          templateName: cfg.defaultTemplate,
+          languageCode: cfg.languageCode,
         });
 
-        const logId = generateId("LOG");
-        const logEntry: NotificationLog = {
-          id: logId,
-          studentId: item.studentId || "UNKNOWN",
+        if (waRes.success) sentCount++;
+
+        results.push({
+          id: generateId("LOG"),
+          studentId: student.id,
           type: "absent_alert",
-          recipientMobile: item.parentMobile,
+          recipientMobile: maskMobile(student.parentMobile),
           text: msg,
           sentAt: new Date().toISOString(),
           status: waRes.success ? "Sent" : "Failed",
-          medium: "WhatsApp"
-        };
-        await getLogsCol(instituteId).doc(logId).set(logEntry);
-        results.push(logEntry);
+          medium: "WhatsApp",
+        });
+      }
+
+      if (sentCount > 0) {
+        await institutesCol().doc(instituteId).set(
+          { whatsappSent: FieldValue.increment(sentCount), updatedAt: new Date().toISOString() },
+          { merge: true }
+        );
       }
 
       res.json({
         success: true,
         count: results.length,
-        logs: results
+        sentCount,
+        logs: results,
       });
     } catch (err: any) {
-      console.error(`[Bulk Absent WhatsApp POST] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to dispatch bulk absent alerts", details: err.message });
+      console.error(`[Bulk Absent WhatsApp POST] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to dispatch bulk absent alerts" });
     }
   });
 
   app.get("/api/attendance/analytics", async (req: AuthenticatedRequest, res) => {
     const instituteId = req.instituteId!;
     try {
-      const snapshot = await getAttendanceCol(instituteId).get();
-      const records = snapshot.docs.map(d => d.data() as AttendanceRecord);
+      let queryRef: FirebaseFirestore.Query = attendanceCol().where("instituteId", "==", instituteId);
+      if (req.role === "teacher") {
+        const assigned = req.assignedBatches || [];
+        if (assigned.length === 0) {
+          return res.json({ totalRecords: 0, presentCount: 0, absentCount: 0, lateCount: 0, averageAttendanceRate: 100 });
+        }
+        queryRef = queryRef.where("batchId", "in", assigned.slice(0, 30));
+      }
+      const snapshot = await queryRef.get();
+      const records = snapshot.docs.map((d) => d.data() as AttendanceDoc);
       const total = records.length;
-      const present = records.filter(r => r.status === "Present").length;
-      const absent = records.filter(r => r.status === "Absent").length;
-      const rate = total > 0 ? Math.round((present / total) * 100) : 100;
+      const present = records.filter((r) => r.status === "Present").length;
+      const absent = records.filter((r) => r.status === "Absent").length;
+      const late = records.filter((r) => r.status === "Late").length;
+      const rate = total > 0 ? Math.round(((present + late) / total) * 100) : 100;
 
       res.json({
         totalRecords: total,
         presentCount: present,
         absentCount: absent,
-        averageAttendanceRate: rate
+        lateCount: late,
+        averageAttendanceRate: rate,
       });
     } catch (err: any) {
-      console.error(`[Attendance Analytics] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to compute attendance analytics", details: err.message });
+      console.error(`[Attendance Analytics] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to compute attendance analytics" });
     }
   });
 
   // -------------------------------------------------------------
-  // FEE INSTALLMENTS (Scoped to req.instituteId)
+  // LAYER 6: FEES (fees/{feeId}) — amount > 0
   // -------------------------------------------------------------
-  app.get("/api/fees/installments", async (req: AuthenticatedRequest, res) => {
+  app.get("/api/fees/installments", requireOwner, async (req: AuthenticatedRequest, res) => {
     const instituteId = req.instituteId!;
     try {
-      const snapshot = await getInstallmentsCol(instituteId).get();
-      const installments: FeeInstallment[] = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...(doc.data() as Omit<FeeInstallment, "id">)
+      const snapshot = await feesCol().where("instituteId", "==", instituteId).get();
+      const fees: FeeDoc[] = snapshot.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<FeeDoc, "id">),
       }));
-      res.json(installments);
+      res.json(fees);
     } catch (err: any) {
-      console.error(`[Fees GET] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to fetch fee installments", details: err.message });
+      console.error(`[Fees GET] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to fetch fees" });
     }
   });
 
-  app.post("/api/fees/pay", writeLimiter, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/fees/pay", requireOwner, writeLimiter, async (req: AuthenticatedRequest, res) => {
     const instituteId = req.instituteId!;
     const validation = validateFeePaymentInput(req.body);
     if (!validation.valid) {
       return res.status(400).json({ error: "Validation failed", details: validation.errors });
     }
 
-    const { installmentId, amount, paymentDate } = req.body;
+    const feeId = String(req.body.feeId || req.body.installmentId);
+    const { amount, paymentDate } = req.body;
 
     try {
-      const docRef = getInstallmentsCol(instituteId).doc(installmentId);
+      const docRef = feesCol().doc(feeId);
       const docSnap = await docRef.get();
-      if (!docSnap.exists) {
-        return res.status(404).json({ error: `Installment ${installmentId} not found` });
+      if (!docSnap.exists || docSnap.data()?.instituteId !== instituteId) {
+        return res.status(404).json({ error: `Fee record ${feeId} not found in this institute` });
       }
 
-      const inst = docSnap.data() as FeeInstallment;
-      const payAmount = Number(amount) || inst.amount;
-      const newPaid = Math.min(inst.amount, (inst.paidAmount || 0) + payAmount);
-      const newStatus = newPaid >= inst.amount ? "Paid" : "Partially Paid";
+      const fee = docSnap.data() as FeeDoc;
+      const payAmount = Number(amount) || fee.amount;
+      const newPaid = Math.min(fee.amount, (fee.paidAmount || 0) + payAmount);
+      const newStatus: FeeDoc["status"] = newPaid >= fee.amount ? "Paid" : "Partially Paid";
       const pDate = paymentDate || new Date().toISOString().split("T")[0];
 
       await docRef.update({
         paidAmount: newPaid,
         status: newStatus,
-        paymentDate: pDate
+        paymentDate: pDate,
       });
 
       res.json({
         success: true,
         installment: {
-          ...inst,
+          id: feeId,
+          ...fee,
           paidAmount: newPaid,
           status: newStatus,
-          paymentDate: pDate
-        }
+          paymentDate: pDate,
+        },
       });
     } catch (err: any) {
-      console.error(`[Fee Pay POST] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to process fee payment", details: err.message });
+      console.error(`[Fee Pay POST] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to process fee payment" });
     }
   });
 
-  app.post("/api/fees/reminder-trigger", writeLimiter, async (req: AuthenticatedRequest, res) => {
+  app.post("/api/fees/reminder-trigger", requireOwner, whatsappLimiter, async (req: AuthenticatedRequest, res) => {
     const instituteId = req.instituteId!;
-    const { studentId, studentName, parentName, parentMobile, dueAmount, dueDate, instituteName } = req.body;
+    const { studentId, feeId } = req.body || {};
 
-    if (!parentMobile) {
-      return res.status(400).json({ error: "Parent mobile is required" });
+    if (!studentId || typeof studentId !== "string") {
+      return res.status(400).json({ error: "studentId is required. Client-supplied phone numbers are not accepted." });
     }
 
     try {
-      const msg = `Fee Due Alert: Hello ${parentName || "Parent"}, ${studentName} has a pending fee installment of ₹${dueAmount} due on ${dueDate}. Please settle at ${instituteName || "ClasSetu"}.`;
-      const waRes = await sendMetaWhatsAppMessage(parentMobile, {
+      const student = await getScopedStudent(instituteId, studentId);
+      if (!student || !student.id) {
+        return res.status(404).json({ error: "Student not found in your institute." });
+      }
+      if (!student.parentMobile) {
+        return res.status(400).json({ error: "No parentMobile stored for this student in Firestore." });
+      }
+
+      let dueAmount = 0;
+      let dueDate = "";
+      if (feeId && typeof feeId === "string") {
+        const feeSnap = await feesCol().doc(feeId).get();
+        if (feeSnap.exists && feeSnap.data()?.instituteId === instituteId && feeSnap.data()?.studentId === student.id) {
+          const feeData = feeSnap.data() as FeeDoc;
+          dueAmount = Math.max(0, feeData.amount - (feeData.paidAmount || 0));
+          dueDate = feeData.dueDate;
+        }
+      }
+
+      const instSnap = await institutesCol().doc(instituteId).get();
+      const instName = String(instSnap.data()?.name || "ClasSetu");
+      const msg = dueAmount > 0
+        ? `Fee Due Alert: Hello ${student.parentName || "Parent"}, ${student.name} has a pending fee installment of ₹${dueAmount}${dueDate ? ` due on ${dueDate}` : ""}. Please settle at ${instName}.`
+        : `Fee Reminder: Hello ${student.parentName || "Parent"}, please check pending fee dues for ${student.name} at ${instName}.`;
+
+      const cfg = getWhatsAppEnvConfig();
+      const waRes = await sendMetaWhatsAppMessage(student.parentMobile, {
         type: "template",
-        templateName: "hello_world",
-        languageCode: "en_US"
+        templateName: cfg.defaultTemplate,
+        languageCode: cfg.languageCode,
       });
 
-      const logId = generateId("LOG");
+      if (waRes.success) {
+        await institutesCol().doc(instituteId).set(
+          { whatsappSent: FieldValue.increment(1), updatedAt: new Date().toISOString() },
+          { merge: true }
+        );
+      }
+
       const logEntry: NotificationLog = {
-        id: logId,
-        studentId: studentId || "UNKNOWN",
+        id: generateId("LOG"),
+        studentId: student.id,
         type: "fee_reminder",
-        recipientMobile: parentMobile,
+        recipientMobile: maskMobile(student.parentMobile),
         text: msg,
         sentAt: new Date().toISOString(),
         status: waRes.success ? "Sent" : "Failed",
-        medium: "WhatsApp"
+        medium: "WhatsApp",
       };
-
-      await getLogsCol(instituteId).doc(logId).set(logEntry);
 
       res.json({
         success: waRes.success,
         log: logEntry,
-        messageId: waRes.messageId
+        messageId: waRes.messageId,
+        error: waRes.error,
       });
     } catch (err: any) {
-      console.error(`[Fee Reminder POST] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to send fee reminder", details: err.message });
+      console.error(`[Fee Reminder POST] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to send fee reminder" });
     }
   });
 
   // -------------------------------------------------------------
-  // NOTICES (Scoped to req.instituteId)
+  // WHATSAPP CONFIGURATION (STRICTLY ENV-BASED, NO FIRESTORE SECRETS)
   // -------------------------------------------------------------
-  app.get("/api/notices", async (req: AuthenticatedRequest, res) => {
-    const instituteId = req.instituteId!;
-    try {
-      const snapshot = await getNoticesCol(instituteId).get();
-      const notices: Notice[] = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...(doc.data() as Omit<Notice, "id">)
-      }));
-      res.json(notices);
-    } catch (err: any) {
-      console.error(`[Notices GET] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to fetch notices", details: err.message });
-    }
+  app.get("/api/whatsapp/config", requireOwner, async (_req: AuthenticatedRequest, res) => {
+    const cfg = getWhatsAppEnvConfig();
+    const maskedToken = cfg.accessToken
+      ? `${cfg.accessToken.substring(0, 4)}...${cfg.accessToken.slice(-4)}`
+      : "";
+
+    res.json({
+      configured: Boolean(cfg.accessToken && cfg.phoneNumberId),
+      source: "environment",
+      maskedToken,
+      phoneNumberId: cfg.phoneNumberId ? `${cfg.phoneNumberId.slice(0, 4)}...` : "",
+      businessAccountId: cfg.businessAccountId ? `${cfg.businessAccountId.slice(0, 4)}...` : "",
+      defaultTemplate: cfg.defaultTemplate,
+      languageCode: cfg.languageCode,
+    });
   });
 
-  app.post("/api/notices", writeLimiter, async (req: AuthenticatedRequest, res) => {
-    const instituteId = req.instituteId!;
-    const validation = validateNoticeInput(req.body);
-    if (!validation.valid) {
-      return res.status(400).json({ error: "Validation failed", details: validation.errors });
-    }
-
-    try {
-      const noticeId = req.body.id || generateId("NTC");
-      const newNotice: Notice = {
-        id: noticeId,
-        title: req.body.title.trim(),
-        body: req.body.body.trim(),
-        recipientType: req.body.recipientType || "All Students",
-        recipients: Array.isArray(req.body.recipients) ? req.body.recipients : [],
-        sentAt: new Date().toISOString(),
-        status: "Delivered"
-      };
-
-      await getNoticesCol(instituteId).doc(noticeId).set(newNotice);
-      res.status(201).json(newNotice);
-    } catch (err: any) {
-      console.error(`[Notice POST] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to post notice", details: err.message });
-    }
-  });
-
-  // -------------------------------------------------------------
-  // AUDIT & NOTIFICATION LOGS (Scoped to req.instituteId)
-  // -------------------------------------------------------------
-  app.get("/api/logs", async (req: AuthenticatedRequest, res) => {
-    const instituteId = req.instituteId!;
-    try {
-      const snapshot = await getLogsCol(instituteId).get();
-      const logs: NotificationLog[] = snapshot.docs.map(doc => ({
-        id: doc.id,
-        ...(doc.data() as Omit<NotificationLog, "id">)
-      }));
-      // Sort newest first
-      logs.sort((a, b) => new Date(b.sentAt || 0).getTime() - new Date(a.sentAt || 0).getTime());
-      res.json(logs);
-    } catch (err: any) {
-      console.error(`[Logs GET] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to fetch logs", details: err.message });
-    }
-  });
-
-  // -------------------------------------------------------------
-  // WHATSAPP CONFIGURATION (TOKEN MASKED - NO RAW TOKEN LEAK)
-  // -------------------------------------------------------------
-  app.get("/api/whatsapp/config", async (req: AuthenticatedRequest, res) => {
-    const instituteId = req.instituteId!;
-    try {
-      const doc = await getInstituteDoc(instituteId).get();
-      const data = doc.data() || {};
-      const waConfig: MetaWhatsAppConfig = data.whatsappConfig || activeWhatsAppConfig;
-
-      const token = waConfig.accessToken || "";
-      const hasToken = Boolean(token);
-      // STRICT MASKING: Never leak the raw accessToken
-      const maskedToken = hasToken
-        ? `${token.substring(0, 6)}...${token.slice(-4)}`
-        : "";
-
-      res.json({
-        configured: Boolean(token && waConfig.phoneNumberId),
-        maskedToken, // ONLY MASKED TOKEN RETURNED!
-        phoneNumberId: waConfig.phoneNumberId || "",
-        businessAccountId: waConfig.businessAccountId || "",
-        defaultTemplate: waConfig.defaultTemplate || "hello_world",
-        languageCode: waConfig.languageCode || "en_US"
-      });
-    } catch (err: any) {
-      console.error(`[WhatsApp Config GET] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to retrieve WhatsApp config", details: err.message });
-    }
-  });
-
-  app.post("/api/whatsapp/config", sensitiveLimiter, async (req: AuthenticatedRequest, res) => {
-    const instituteId = req.instituteId!;
-    const { accessToken, phoneNumberId, businessAccountId, defaultTemplate, languageCode } = req.body;
-
-    try {
-      const doc = await getInstituteDoc(instituteId).get();
-      const existingConfig = doc.data()?.whatsappConfig || activeWhatsAppConfig;
-
-      const updatedConfig: MetaWhatsAppConfig = {
-        accessToken: accessToken !== undefined && accessToken !== "" ? String(accessToken).trim() : existingConfig.accessToken,
-        phoneNumberId: phoneNumberId !== undefined ? String(phoneNumberId).trim() : existingConfig.phoneNumberId,
-        businessAccountId: businessAccountId !== undefined ? String(businessAccountId).trim() : existingConfig.businessAccountId,
-        defaultTemplate: defaultTemplate !== undefined ? String(defaultTemplate).trim() || "hello_world" : existingConfig.defaultTemplate,
-        languageCode: languageCode !== undefined ? String(languageCode).trim() || "en_US" : existingConfig.languageCode
-      };
-
-      await getInstituteDoc(instituteId).set({ whatsappConfig: updatedConfig }, { merge: true });
-
-      const token = updatedConfig.accessToken || "";
-      const maskedToken = token.length > 8 ? `${token.substring(0, 6)}...${token.slice(-4)}` : (token ? "******" : "");
-
-      res.json({
-        success: true,
-        message: "Meta WhatsApp credentials updated successfully",
-        config: {
-          configured: Boolean(token && updatedConfig.phoneNumberId),
-          maskedToken,
-          phoneNumberId: updatedConfig.phoneNumberId,
-          businessAccountId: updatedConfig.businessAccountId,
-          defaultTemplate: updatedConfig.defaultTemplate,
-          languageCode: updatedConfig.languageCode
-        }
-      });
-    } catch (err: any) {
-      console.error(`[WhatsApp Config POST] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to save WhatsApp config", details: err.message });
-    }
-  });
-
-  app.post("/api/whatsapp/test-send", sensitiveLimiter, async (req: AuthenticatedRequest, res) => {
-    const instituteId = req.instituteId!;
-    const { testMobile, customMessage } = req.body;
-
-    if (!testMobile) {
-      return res.status(400).json({ error: "testMobile is required" });
-    }
-
-    try {
-      const doc = await getInstituteDoc(instituteId).get();
-      const waConfig: MetaWhatsAppConfig = doc.data()?.whatsappConfig || activeWhatsAppConfig;
-
-      const result = await sendMetaWhatsAppMessage(testMobile, {
-        type: "template",
-        templateName: waConfig.defaultTemplate || "hello_world",
-        languageCode: waConfig.languageCode || "en_US",
-        parameters: [],
-        overrideConfig: waConfig
-      });
-
-      const logId = generateId("LOG");
-      const logEntry: NotificationLog = {
-        id: logId,
-        studentId: "TEST_RECIPIENT",
-        type: "notice",
-        recipientMobile: testMobile,
-        text: customMessage || "Meta WhatsApp Cloud API Gateway Verification Test",
-        sentAt: new Date().toISOString(),
-        status: result.success ? "Sent" : "Failed",
-        medium: "WhatsApp"
-      };
-
-      await getLogsCol(instituteId).doc(logId).set(logEntry);
-
-      res.json({
-        success: result.success,
-        message: result.success ? "Test message dispatched successfully" : result.error,
-        details: result
-      });
-    } catch (err: any) {
-      console.error(`[WhatsApp Test POST] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to dispatch test message", details: err.message });
-    }
-  });
-
-  // -------------------------------------------------------------
-  // GEMINI AI BATCH SCHEDULING (Scoped to req.instituteId)
-  // -------------------------------------------------------------
-  app.post("/api/ai/schedule", writeLimiter, async (req: AuthenticatedRequest, res) => {
-    const instituteId = req.instituteId!;
-    try {
-      const [stuSnap, batSnap] = await Promise.all([
-        getStudentsCol(instituteId).get(),
-        getBatchesCol(instituteId).get()
-      ]);
-
-      const students = stuSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-      const batches = batSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-
-      const systemPrompt = `You are the ClasSetu AI Smart Batch Scheduler Assistant.
-Analyze student availability, tuition timing preferences, and current batch capacities.
-Output a JSON object with:
-- "analysis": summary text
-- "assignments": array of { "studentId": string, "batchId": string, "reason": string }`;
-
-      const response = await ai.models.generateContent({
-        model: "gemini-2.5-flash",
-        contents: [
-          { role: "user", parts: [{ text: `${systemPrompt}\n\nStudents:\n${JSON.stringify(students)}\n\nBatches:\n${JSON.stringify(batches)}` }] }
-        ],
-        config: {
-          responseMimeType: "application/json"
-        }
-      });
-
-      const json = JSON.parse(response.text || "{}");
-      res.json(json);
-    } catch (err: any) {
-      console.error(`[AI Schedule POST] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to generate AI schedule", details: err.message });
-    }
-  });
-
-  app.post("/api/ai/finalize", writeLimiter, async (req: AuthenticatedRequest, res) => {
-    const instituteId = req.instituteId!;
-    const { assignments } = req.body;
-
-    if (!Array.isArray(assignments)) {
-      return res.status(400).json({ error: "Assignments array is required" });
-    }
-
-    try {
-      const batchWrite = firestore.batch();
-      for (const item of assignments) {
-        if (item.studentId && item.batchId) {
-          const ref = getStudentsCol(instituteId).doc(item.studentId);
-          batchWrite.update(ref, {
-            batchId: item.batchId,
-            updatedAt: new Date().toISOString()
-          });
-        }
-      }
-      await batchWrite.commit();
-      res.json({ success: true, count: assignments.length });
-    } catch (err: any) {
-      console.error(`[AI Finalize POST] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to finalize schedule", details: err.message });
-    }
+  app.post("/api/whatsapp/config", requireOwner, sensitiveLimiter, (_req, res) => {
+    res.status(400).json({
+      error: "Storing WhatsApp credentials or access tokens in Firestore is disabled. Configure WHATSAPP_ACCESS_TOKEN, WHATSAPP_PHONE_NUMBER_ID, and WHATSAPP_BUSINESS_ACCOUNT_ID via environment variables / Secret Manager.",
+    });
   });
 
   // -------------------------------------------------------------
   // REPORTS DOWNLOAD (Scoped to req.instituteId)
   // -------------------------------------------------------------
-  app.get("/api/reports/download", async (req: AuthenticatedRequest, res) => {
+  app.get("/api/reports/download", requireOwner, async (req: AuthenticatedRequest, res) => {
     const instituteId = req.instituteId!;
     const { type } = req.query;
 
     try {
       if (type === "students") {
-        const snap = await getStudentsCol(instituteId).get();
-        const students = snap.docs.map(d => d.data() as Student);
-        let csv = "ID,Name,Parent Name,Parent Mobile,Class,Fees Amount,Status\n";
-        students.forEach(s => {
-          csv += `"${s.id}","${s.name}","${s.parentName}","${s.parentMobile}","${s.class}",${s.feesAmount},"${s.status}"\n`;
+        const snap = await studentsCol().where("instituteId", "==", instituteId).get();
+        let csv = "ID,SerialNo,Name,Parent Mobile,Batch ID,Status\n";
+        snap.docs.forEach((d) => {
+          const s = d.data() as StudentDoc;
+          csv += [d.id, s.serialNo, s.name, s.parentMobile, s.batchId || "", s.status].map(csvEscape).join(",") + "\n";
         });
         res.setHeader("Content-Type", "text/csv");
         res.setHeader("Content-Disposition", 'attachment; filename="students.csv"');
         return res.send(csv);
       }
 
-      const snap = await getAttendanceCol(instituteId).get();
-      const records = snap.docs.map(d => d.data() as AttendanceRecord);
-      let csv = "Date,Student ID,Status\n";
-      records.forEach(r => {
-        csv += `"${r.date}","${r.studentId}","${r.status}"\n`;
+      const snap = await attendanceCol().where("instituteId", "==", instituteId).get();
+      let csv = "Date,Batch ID,Student ID,Status\n";
+      snap.docs.forEach((d) => {
+        const r = d.data() as AttendanceDoc;
+        csv += [r.date, r.batchId, r.studentId, r.status].map(csvEscape).join(",") + "\n";
       });
       res.setHeader("Content-Type", "text/csv");
       res.setHeader("Content-Disposition", 'attachment; filename="attendance.csv"');
       return res.send(csv);
     } catch (err: any) {
-      console.error(`[Reports Download] Error for ${instituteId}:`, err);
-      res.status(500).json({ error: "Failed to generate report", details: err.message });
+      console.error(`[Reports Download] Error for ${instituteId}:`, err.message);
+      res.status(500).json({ error: "Failed to generate report" });
+    }
+  });
+
+  // -------------------------------------------------------------
+  // CROSS-INSTITUTE STUDENT TRANSFERS (Admin SDK verified & atomic)
+  // Keeps `students` strictly isolated to instituteId == request.auth.uid
+  // -------------------------------------------------------------
+  async function findStudentByTransferCode(rawCode: string) {
+    const directSnap = await studentsCol().doc(rawCode).get();
+    if (directSnap.exists) {
+      return directSnap;
+    }
+    const bySerialSnap = await studentsCol().where("serialNo", "==", rawCode).limit(1).get();
+    if (!bySerialSnap.empty) {
+      return bySerialSnap.docs[0];
+    }
+    return null;
+  }
+
+  // Scoped lookup returning ONLY minimal non-sensitive fields
+  app.post("/api/transfers/lookup", requireOwner, transferLookupLimiter, async (req: AuthenticatedRequest, res) => {
+    const callerInstituteId = req.instituteId!;
+    const rawCode = typeof req.body?.studentCode === "string" ? req.body.studentCode.trim() : "";
+
+    if (!isValidDocId(rawCode)) {
+      return res.status(400).json({ error: "Invalid student transfer code format." });
+    }
+
+    try {
+      const studentSnap = await findStudentByTransferCode(rawCode);
+      if (!studentSnap || !studentSnap.exists) {
+        return res.status(404).json({ error: "No student record found for the provided code." });
+      }
+
+      const data = studentSnap.data() || {};
+      const ownerInstituteId = typeof data.instituteId === "string" ? data.instituteId : "";
+      let currentInstituteName = "Registered Institute";
+
+      if (ownerInstituteId) {
+        const instSnap = await institutesCol().doc(ownerInstituteId).get();
+        if (instSnap.exists && typeof instSnap.data()?.name === "string" && instSnap.data()!.name.trim()) {
+          currentInstituteName = instSnap.data()!.name.trim();
+        }
+      }
+
+      return res.json({
+        found: true,
+        student: {
+          id: studentSnap.id,
+          serialNo: data.serialNo ?? studentSnap.id,
+          name: typeof data.name === "string" ? data.name : "",
+          grade: typeof data.grade === "string" && data.grade ? data.grade : (typeof data.gradeLevel === "string" ? data.gradeLevel : ""),
+          currentInstituteName,
+          isOwnedByCurrentInstitute: ownerInstituteId === callerInstituteId,
+        },
+      });
+    } catch (err: any) {
+      console.error(`[Transfer Lookup] Error for ${callerInstituteId}:`, err.message);
+      return res.status(500).json({ error: "Failed to look up student record." });
+    }
+  });
+
+  // Create a PENDING transfer request server-side (never exposes phone/ownerId to requester)
+  app.post("/api/transfers/request", requireOwner, transferLookupLimiter, async (req: AuthenticatedRequest, res) => {
+    const toInstituteId = req.instituteId!;
+    const rawCode = typeof req.body?.studentCode === "string" ? req.body.studentCode.trim() : "";
+
+    if (!isValidDocId(rawCode)) {
+      return res.status(400).json({ error: "Invalid student transfer code format." });
+    }
+
+    try {
+      const studentSnap = await findStudentByTransferCode(rawCode);
+      if (!studentSnap || !studentSnap.exists) {
+        return res.status(404).json({ error: "No student record found for the provided code." });
+      }
+
+      const studentData = studentSnap.data() || {};
+      const fromInstituteId = typeof studentData.instituteId === "string" ? studentData.instituteId.trim() : "";
+      if (!fromInstituteId) {
+        return res.status(400).json({ error: "Student record has no valid owning institute." });
+      }
+      if (fromInstituteId === toInstituteId) {
+        return res.status(409).json({ error: "This student is already enrolled in your institute." });
+      }
+
+      // Prevent duplicate pending requests from the same receiving institute
+      const existingSnap = await transferRequestsCol()
+        .where("student_code", "==", studentSnap.id)
+        .where("to_institute_id", "==", toInstituteId)
+        .get();
+
+      const hasPending = existingSnap.docs.some((d) => {
+        const st = String(d.data()?.request_status || d.data()?.status || "").toUpperCase();
+        return st === "PENDING";
+      });
+      if (hasPending) {
+        return res.status(409).json({ error: "A pending transfer request for this student already exists." });
+      }
+
+      const docRef = await transferRequestsCol().add({
+        student_code: studentSnap.id,
+        student_name: typeof studentData.name === "string" ? studentData.name : "",
+        student_phone: typeof studentData.parentMobile === "string" ? studentData.parentMobile : "",
+        from_institute_id: fromInstituteId,
+        to_institute_id: toInstituteId,
+        request_status: "PENDING",
+        created_at: FieldValue.serverTimestamp(),
+      });
+
+      return res.status(201).json({
+        success: true,
+        requestId: docRef.id,
+        status: "PENDING",
+      });
+    } catch (err: any) {
+      console.error(`[Transfer Request] Error for ${toInstituteId}:`, err.message);
+      return res.status(500).json({ error: "Failed to submit transfer request." });
+    }
+  });
+
+  // Atomically approve a pending transfer request via Firebase Admin SDK
+  // Security: Only the student's current owning institute (from_institute_id) can release/approve the transfer
+  app.post("/api/transfers/:requestId/approve", requireOwner, async (req: AuthenticatedRequest, res) => {
+    const callerUid = req.instituteId!;
+    const requestId = typeof req.params.requestId === "string" ? req.params.requestId.trim() : "";
+
+    if (!isValidDocId(requestId)) {
+      return res.status(400).json({ error: "Invalid transfer request ID." });
+    }
+
+    try {
+      const result = await firestore.runTransaction(async (tx) => {
+        const reqRef = transferRequestsCol().doc(requestId);
+        const reqSnap = await tx.get(reqRef);
+
+        if (!reqSnap.exists) {
+          return { status: 404 as const, error: "Transfer request not found." };
+        }
+
+        const reqData = reqSnap.data() || {};
+        const currentStatus = String(reqData.request_status || reqData.status || "").toUpperCase();
+        if (currentStatus !== "PENDING") {
+          return { status: 409 as const, error: `Transfer request is already ${currentStatus || "resolved"}.` };
+        }
+
+        const fromInstituteId = typeof reqData.from_institute_id === "string" ? reqData.from_institute_id.trim() : "";
+        const toInstituteId = typeof reqData.to_institute_id === "string" ? reqData.to_institute_id.trim() : "";
+        const studentId = typeof reqData.student_code === "string" ? reqData.student_code.trim() : "";
+
+        if (!fromInstituteId || !toInstituteId || !isValidDocId(studentId)) {
+          return { status: 400 as const, error: "Transfer request record is incomplete." };
+        }
+
+        // Only the source/owning institute may approve & release its own student
+        if (fromInstituteId !== callerUid) {
+          return {
+            status: 403 as const,
+            error: "Forbidden: Only the student's current institute can approve a pending transfer request.",
+          };
+        }
+
+        const studentRef = studentsCol().doc(studentId);
+        const studentSnap = await tx.get(studentRef);
+        if (!studentSnap.exists) {
+          return { status: 404 as const, error: "Target student record no longer exists." };
+        }
+
+        const studentData = studentSnap.data() || {};
+        if (studentData.instituteId !== fromInstituteId) {
+          return { status: 409 as const, error: "Student ownership has already changed." };
+        }
+
+        tx.update(studentRef, {
+          instituteId: toInstituteId,
+          batchId: null,
+          deleted_status: 0,
+          status: "ACTIVE",
+          updatedAt: FieldValue.serverTimestamp(),
+        });
+
+        tx.update(reqRef, {
+          request_status: "APPROVED",
+          resolved_at: FieldValue.serverTimestamp(),
+        });
+
+        return {
+          status: 200 as const,
+          studentId,
+          requestId,
+        };
+      });
+
+      if (result.status !== 200) {
+        return res.status(result.status).json({ error: result.error });
+      }
+
+      return res.json({
+        success: true,
+        requestId: result.requestId,
+        studentId: result.studentId,
+        status: "APPROVED",
+      });
+    } catch (err: any) {
+      console.error(`[Transfer Approve] Error for ${callerUid} / ${requestId}:`, err.message);
+      return res.status(500).json({ error: "Failed to approve transfer request." });
+    }
+  });
+
+  // Reject (source) or cancel (requester) a pending transfer request
+  app.post("/api/transfers/:requestId/reject", requireOwner, async (req: AuthenticatedRequest, res) => {
+    const callerUid = req.instituteId!;
+    const requestId = typeof req.params.requestId === "string" ? req.params.requestId.trim() : "";
+
+    if (!isValidDocId(requestId)) {
+      return res.status(400).json({ error: "Invalid transfer request ID." });
+    }
+
+    try {
+      const result = await firestore.runTransaction(async (tx) => {
+        const reqRef = transferRequestsCol().doc(requestId);
+        const reqSnap = await tx.get(reqRef);
+
+        if (!reqSnap.exists) {
+          return { status: 404 as const, error: "Transfer request not found." };
+        }
+
+        const reqData = reqSnap.data() || {};
+        const currentStatus = String(reqData.request_status || reqData.status || "").toUpperCase();
+        if (currentStatus !== "PENDING") {
+          return { status: 409 as const, error: `Transfer request is already ${currentStatus || "resolved"}.` };
+        }
+
+        const fromInstituteId = typeof reqData.from_institute_id === "string" ? reqData.from_institute_id.trim() : "";
+        const toInstituteId = typeof reqData.to_institute_id === "string" ? reqData.to_institute_id.trim() : "";
+        if (fromInstituteId !== callerUid && toInstituteId !== callerUid) {
+          return { status: 403 as const, error: "Forbidden: You are not authorized to modify this transfer request." };
+        }
+
+        tx.update(reqRef, {
+          request_status: "REJECTED",
+          resolved_at: FieldValue.serverTimestamp(),
+        });
+
+        return { status: 200 as const, requestId };
+      });
+
+      if (result.status !== 200) {
+        return res.status(result.status).json({ error: result.error });
+      }
+
+      return res.json({ success: true, requestId: result.requestId, status: "REJECTED" });
+    } catch (err: any) {
+      console.error(`[Transfer Reject] Error for ${callerUid} / ${requestId}:`, err.message);
+      return res.status(500).json({ error: "Failed to reject transfer request." });
     }
   });
 
@@ -1407,7 +1846,7 @@ Output a JSON object with:
 }
 
 // ==========================================
-// 8. SERVER BOOTSTRAP (Dev & Production)
+// 9. SERVER BOOTSTRAP (Dev & Production)
 // ==========================================
 async function startServer() {
   const isServerless = process.env.NETLIFY === "true" || process.env.LAMBDA_TASK_ROOT !== undefined;

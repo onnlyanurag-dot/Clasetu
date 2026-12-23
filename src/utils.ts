@@ -64,3 +64,25 @@ export async function authFetch(url: string, options: RequestInit = {}): Promise
     headers,
   });
 }
+
+/**
+ * Neutralizes CSV formula injection (leading =, +, -, @, tab, CR) and quotes cell safely.
+ */
+export function safeCell(val: unknown): string {
+  const s = String(val ?? "");
+  const neutralized = /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+  return `"${neutralized.replace(/"/g, '""')}"`;
+}
+
+/**
+ * Escapes HTML special characters before interpolating into HTML strings.
+ */
+export function escapeHtml(val: unknown): string {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+

@@ -193,18 +193,14 @@ export default function WhatsAppCenterView({
           setActionSuccess(`WhatsApp Absent Alert successfully sent to ${student.parentName} (${mobile})!`);
         }
       } else {
-        // Fallback direct POST
+        // Fallback direct POST (server reads parentMobile strictly from Firestore)
         const res = await authFetch("/api/absent/send-whatsapp", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             studentId: student.id,
-            studentName: student.name,
-            parentName: student.parentName || student.name,
-            parentMobile: mobile,
             date: selectedDate,
-            customMessage: msg,
-            instituteName: settings?.name || "Alpha Coaching"
+            customMessage: msg
           })
         }).then(r => r.json());
 
@@ -250,25 +246,18 @@ export default function WhatsAppCenterView({
           setActionSuccess(`WhatsApp absent alerts dispatched to ${absentStudents.length} absent students' parents!`);
         }
       } else {
-        const payload = absentStudents.map(s => {
-          const batch = batches.find(b => b.id === s.batchId);
-          return {
-            studentId: s.id,
-            studentName: s.name,
-            parentName: s.parentName || s.name,
-            parentMobile: s.parentMobile,
-            date: selectedDate,
-            batchName: batch?.name || "General",
-            customMessage: formatAbsentMessage(s)
-          };
-        });
+        const payload = absentStudents.map(s => ({
+          studentId: s.id,
+          customMessage: formatAbsentMessage(s)
+        }));
 
         const res = await authFetch("/api/absent/bulk-whatsapp", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            records: payload,
-            instituteName: settings?.name || "Alpha Coaching"
+            studentIds: absentStudents.map(s => s.id),
+            date: selectedDate,
+            records: payload
           })
         }).then(r => r.json());
 

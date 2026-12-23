@@ -63,8 +63,24 @@ export default function FeesManagerView({
 
   const [alertSuccess, setAlertSuccess] = useState("");
 
-  // Dialogue folder state for a specific student's consolidated billing profile
-  const [selectedStudent, setSelectedStudent] = useState<Student | null>(null);
+  const getStudentInstallments = (student: Student) => {
+    const idSet = new Set(
+      [
+        student.id,
+        student.docId || "",
+        student.serialNo !== undefined && student.serialNo !== null ? String(student.serialNo) : ""
+      ].filter(Boolean)
+    );
+    return installments
+      .filter((i) => idSet.has(i.studentId))
+      .sort((a, b) => a.installmentNumber - b.installmentNumber);
+  };
+
+  // Dialogue folder state for a specific student's consolidated billing profile (always read live from students prop)
+  const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
+  const selectedStudent = selectedStudentId
+    ? students.find((s) => s.id === selectedStudentId) || null
+    : null;
 
   // Payment form state inside the student profile folder
   const [activePayingInst, setActivePayingInst] = useState<FeeInstallment | null>(null);
@@ -188,7 +204,7 @@ export default function FeesManagerView({
       doc.setFont("helvetica", "bold");
       doc.text("Fees Plan:", 85, 69);
       doc.setFont("helvetica", "normal");
-      doc.text((student.feesPlan || "Quarterly").toUpperCase(), 110, 69);
+      doc.text(String(student.paymentTerms || student.feesPlan || "Quarterly").toUpperCase(), 110, 69);
 
       // Line separator
       doc.line(15, 76, 133, 76);
@@ -411,7 +427,7 @@ export default function FeesManagerView({
             <div class="meta-item"><strong>Student Name:</strong> ${student.name}</div>
             <div class="meta-item" style="text-align: right;"><strong>Student ID:</strong> ${student.id}</div>
             <div class="meta-item"><strong>Class/Grade:</strong> ${student.gradeLevel || student.grade || "N/A"}</div>
-            <div class="meta-item" style="text-align: right;"><strong>Fees Plan:</strong> ${(student.feesPlan || "quarterly").toUpperCase()}</div>
+            <div class="meta-item" style="text-align: right;"><strong>Fees Plan:</strong> ${String(student.paymentTerms || student.feesPlan || "quarterly").toUpperCase()}</div>
           </div>
           
           <table class="details-table">
@@ -485,13 +501,16 @@ export default function FeesManagerView({
 
   const filteredStudentsWithBilling = studentsFilteredByBatch.filter((student) => {
     const query = searchQuery.toLowerCase();
-    const studentInsts = installments.filter((i) => i.studentId === student.id);
+    const studentInsts = getStudentInstallments(student);
     
     const matchesSearch = student.name.toLowerCase().includes(query) || student.id.toLowerCase().includes(query);
     
-    const totalPlanFees = studentInsts.reduce((s, inst) => s + inst.amount, 0);
+    const totalPlanFees =
+      studentInsts.length > 0
+        ? studentInsts.reduce((s, inst) => s + inst.amount, 0)
+        : Number(student.totalFee ?? student.totalFees ?? student.feesAmount ?? 0) || 0;
     const totalPaidQty = studentInsts.reduce((s, inst) => s + inst.paidAmount, 0);
-    const totalPendingQty = totalPlanFees - totalPaidQty;
+    const totalPendingQty = Math.max(0, totalPlanFees - totalPaidQty);
 
     let passStatus = true;
     if (statusFilter !== "") {
@@ -510,13 +529,19 @@ export default function FeesManagerView({
     return matchesSearch && passStatus;
   });
 
-  // Filter installments to only belong to the visible filtered students
-  const visibleStudentIds = new Set(filteredStudentsWithBilling.map((s) => s.id));
-  const visibleInstallments = installments.filter((i) => visibleStudentIds.has(i.studentId));
-
-  const totalDueSum = visibleInstallments.reduce((sum, inst) => sum + inst.amount, 0);
-  const totalCollectedSum = visibleInstallments.reduce((sum, inst) => sum + inst.paidAmount, 0);
-  const totalPendingSum = totalDueSum - totalCollectedSum;
+  // Aggregate stats always aligned with live students + matched fees docs
+  const totalDueSum = filteredStudentsWithBilling.reduce((sum, student) => {
+    const sInsts = getStudentInstallments(student);
+    if (sInsts.length > 0) {
+      return sum + sInsts.reduce((acc, inst) => acc + inst.amount, 0);
+    }
+    return sum + (Number(student.totalFee ?? student.totalFees ?? student.feesAmount ?? 0) || 0);
+  }, 0);
+  const totalCollectedSum = filteredStudentsWithBilling.reduce((sum, student) => {
+    const sInsts = getStudentInstallments(student);
+    return sum + sInsts.reduce((acc, inst) => acc + inst.paidAmount, 0);
+  }, 0);
+  const totalPendingSum = Math.max(0, totalDueSum - totalCollectedSum);
 
   return (
     <div className="space-y-6">
@@ -762,15 +787,19 @@ export default function FeesManagerView({
                 </tr>
               ) : (
                 filteredStudentsWithBilling.map((student) => {
-                  const studentInsts = installments.filter((i) => i.studentId === student.id);
-                  const totalPlanFees = studentInsts.reduce((s, inst) => s + inst.amount, 0);
+                  const studentInsts = getStudentInstallments(student);
+                  const totalPlanFees =
+                    studentInsts.length > 0
+                      ? studentInsts.reduce((s, inst) => s + inst.amount, 0)
+                      : Number(student.totalFee ?? student.totalFees ?? student.feesAmount ?? 0) || 0;
                   const totalPaidQty = studentInsts.reduce((s, inst) => s + inst.paidAmount, 0);
-                  const totalPendingQty = totalPlanFees - totalPaidQty;
+                  const totalPendingQty = Math.max(0, totalPlanFees - totalPaidQty);
+                  const liveFeesPlan = student.paymentTerms || student.feesPlan || "quarterly";
 
                   return (
                     <tr 
                       key={student.id} 
-                      onClick={() => setSelectedStudent(student)}
+                      onClick={() => setSelectedStudentId(student.id)}
                       className="hover:bg-slate-50/55 transition-colors cursor-pointer"
                     >
                       <td className="py-4 px-6">
@@ -791,7 +820,7 @@ export default function FeesManagerView({
 
                       <td className="py-4 px-3 font-medium text-slate-500 align-middle">
                         <span className="bg-slate-100 text-slate-700 text-[10px] font-bold px-2 py-0.5 rounded-full uppercase">
-                          {student.feesPlan}
+                          {liveFeesPlan}
                         </span>
                       </td>
 
@@ -815,7 +844,7 @@ export default function FeesManagerView({
                         <button 
                           onClick={(e) => {
                             e.stopPropagation();
-                            setSelectedStudent(student);
+                            setSelectedStudentId(student.id);
                           }}
                           className="p-1 px-3 bg-slate-900 text-white rounded-lg hover:bg-slate-800 font-bold text-xs shadow inline-flex items-center gap-1 cursor-pointer"
                         >
@@ -837,7 +866,7 @@ export default function FeesManagerView({
           className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4 overflow-y-auto overscroll-contain"
           onClick={(e) => {
             if (e.target === e.currentTarget) {
-              setSelectedStudent(null);
+              setSelectedStudentId(null);
               setActivePayingInst(null);
               setPayingAmount("");
             }
@@ -850,12 +879,12 @@ export default function FeesManagerView({
                 <span className="bg-indigo-600 p-2 rounded-xl text-lg text-white">💵</span>
                 <div>
                   <h3 className="font-display text-base font-bold">{selectedStudent.name}'s Fees Folder</h3>
-                  <p className="text-[10px] text-slate-400">Grade: {selectedStudent.grade} • ID: {selectedStudent.id}</p>
+                  <p className="text-[10px] text-slate-400">Grade: {selectedStudent.gradeLevel || selectedStudent.grade} • ID: {selectedStudent.id}</p>
                 </div>
               </div>
               <button 
                 onClick={() => {
-                  setSelectedStudent(null);
+                  setSelectedStudentId(null);
                   setActivePayingInst(null);
                   setPayingAmount("");
                 }} 
@@ -869,11 +898,14 @@ export default function FeesManagerView({
               
               {/* Profile aggregate summary box */}
               {(() => {
-                const sInsts = installments.filter((i) => i.studentId === selectedStudent.id);
-                const sFeesPlan = (selectedStudent.feesPlan || "quarterly").toUpperCase();
-                const totalPlan = sInsts.reduce((s, i) => s + i.amount, 0);
+                const sInsts = getStudentInstallments(selectedStudent);
+                const sFeesPlan = String(selectedStudent.paymentTerms || selectedStudent.feesPlan || "quarterly").toUpperCase();
+                const totalPlan =
+                  sInsts.length > 0
+                    ? sInsts.reduce((s, i) => s + i.amount, 0)
+                    : Number(selectedStudent.totalFee ?? selectedStudent.totalFees ?? selectedStudent.feesAmount ?? 0) || 0;
                 const totalPaid = sInsts.reduce((s, i) => s + i.paidAmount, 0);
-                const outstanding = totalPlan - totalPaid;
+                const outstanding = Math.max(0, totalPlan - totalPaid);
 
                 return (
                   <div className="bg-slate-50 border rounded-2xl p-4 grid grid-cols-3 gap-2 text-center font-sans">
@@ -897,11 +929,11 @@ export default function FeesManagerView({
               <div className="space-y-4">
                 <h4 className="font-display font-medium text-xs uppercase tracking-wider text-slate-400">Installments billing splits breakdown</h4>
                 <div className="space-y-3">
-                  {installments.filter((i) => i.studentId === selectedStudent.id).map((inst) => {
+                  {getStudentInstallments(selectedStudent).map((inst) => {
                     const isPaid = inst.status === "Paid";
                     const isPartial = inst.status === "Partially Paid";
-                    const outstanding = inst.amount - inst.paidAmount;
-                    const pct = Math.round((inst.paidAmount / inst.amount) * 100);
+                    const outstanding = Math.max(0, inst.amount - inst.paidAmount);
+                    const pct = inst.amount > 0 ? Math.min(100, Math.round((inst.paidAmount / inst.amount) * 100)) : 0;
 
                     return (
                       <div key={inst.id} className={`p-4 rounded-xl border ${
@@ -1066,7 +1098,7 @@ export default function FeesManagerView({
             <div className="p-4 bg-slate-50 border-t flex justify-end">
               <button 
                 onClick={() => {
-                  setSelectedStudent(null);
+                  setSelectedStudentId(null);
                   setActivePayingInst(null);
                   setPayingAmount("");
                 }} 

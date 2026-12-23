@@ -121,17 +121,12 @@ export default function BatchAttendanceView({
     }
     setSendingAbsentId(student.id);
     try {
-      const batchObj = batches.find(b => b.id === student.batchId);
       const res = await authFetch("/api/absent/send-whatsapp", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           studentId: student.id,
-          studentName: student.name,
-          parentName: student.parentName || student.name,
-          parentMobile: mobile,
-          date: attendanceDate,
-          batchName: batchObj?.name || "General Batch"
+          date: attendanceDate
         })
       }).then(r => r.json());
       if (res.success) {
@@ -872,56 +867,6 @@ export default function BatchAttendanceView({
                   </div>
                 </div>
 
-                {/* Assigned Teachers selection */}
-                <div>
-                  <div className="flex justify-between items-center mb-1.5 animate-fade-in">
-                    <label className="block text-xs font-bold text-slate-500 uppercase">Assigned Teachers</label>
-                    {teachers.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const allSelected = bTeachers.length === teachers.length;
-                          setBTeachers(allSelected ? [] : teachers.map(t => t.id));
-                        }}
-                        className="text-[10px] text-emerald-600 font-extrabold hover:underline"
-                      >
-                        {bTeachers.length === teachers.length ? "Deselect All" : "Select All Teachers"}
-                      </button>
-                    )}
-                  </div>
-                  
-                  {teachers.length === 0 ? (
-                    <p className="text-xs text-slate-400 italic bg-slate-50 p-3 rounded-xl border border-slate-100">
-                      No active registered teachers found in system. Create accounts in Settings Desk tab first!
-                    </p>
-                  ) : (
-                    <div className="max-h-[120px] overflow-y-auto overscroll-contain border border-slate-250/70 rounded-xl p-3 bg-slate-50 space-y-2">
-                      {teachers.map((t) => {
-                        const isChecked = bTeachers.includes(t.id);
-                        return (
-                          <label key={t.id} className="flex items-center gap-2.5 p-1.5 hover:bg-slate-100 rounded-lg cursor-pointer transition-colors text-xs font-semibold text-slate-700 select-none">
-                            <input 
-                              type="checkbox"
-                              checked={isChecked}
-                              onChange={() => {
-                                setBTeachers(prev => 
-                                  prev.includes(t.id) 
-                                    ? prev.filter(id => id !== t.id) 
-                                    : [...prev, t.id]
-                                );
-                              }}
-                              className="w-4 h-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer accent-emerald-600"
-                            />
-                            <div>
-                              <span className="font-bold text-slate-800 block leading-tight">{t.name}</span>
-                              <span className="text-[9px] text-slate-400 font-mono">{t.email}</span>
-                            </div>
-                          </label>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
               </div>
 
               {/* Pinned Action Footer */}

@@ -15,6 +15,7 @@ import {
   RefreshCw
 } from "lucide-react";
 import { NotificationLog, InstituteSettings } from "../types";
+import { escapeHtml } from "../utils";
 
 interface BillingManagerViewProps {
   instituteData?: {
@@ -74,12 +75,18 @@ export default function BillingManagerView({
         setDownloading(false);
         return;
       }
+      printWindow.opener = null;
+
+      const safeInstituteName = escapeHtml(settings?.name || "ClasSetu");
+      const safeFullInstituteName = escapeHtml(settings?.name || "ClasSetu Premium Coaching");
+      const safeSelectedMonth = escapeHtml(selectedMonth);
+      const safeGeneratedAt = escapeHtml(new Date().toLocaleString());
 
       const content = `
         <!DOCTYPE html>
         <html>
         <head>
-          <title>Billing Statement - ${settings?.name || "ClasSetu"}</title>
+          <title>Billing Statement - ${safeInstituteName}</title>
           <style>
             body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; padding: 40px; color: #1e293b; line-height: 1.5; }
             .header { display: flex; justify-content: space-between; border-bottom: 2px solid #e2e8f0; padding-bottom: 20px; margin-bottom: 30px; }
@@ -95,13 +102,13 @@ export default function BillingManagerView({
         <body>
           <div class="header">
             <div>
-              <div class="logo">${settings?.name || "ClasSetu Premium Coaching"}</div>
+              <div class="logo">${safeFullInstituteName}</div>
               <div style="color: #64748b; font-size: 13px; margin-top: 4px;">Pay As You Go API Usage & Billing Statement</div>
-              <div style="font-size: 12px; color: #475569; margin-top: 4px;">Billing Period: ${selectedMonth}</div>
+              <div style="font-size: 12px; color: #475569; margin-top: 4px;">Billing Period: ${safeSelectedMonth}</div>
             </div>
             <div style="text-align: right;">
               <span class="badge">Pay As You Go Plan</span>
-              <div style="font-size: 11px; color: #64748b; margin-top: 6px;">Generated: ${new Date().toLocaleString()}</div>
+              <div style="font-size: 11px; color: #64748b; margin-top: 6px;">Generated: ${safeGeneratedAt}</div>
             </div>
           </div>
 
