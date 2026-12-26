@@ -23,7 +23,7 @@ import {
 import { InstituteSettings, Teacher, Student, Batch, FeeInstallment, AttendanceRecord } from "../types";
 import { doc, setDoc, updateDoc, deleteDoc, serverTimestamp, collection, query, where, getDocs, onSnapshot, writeBatch } from "firebase/firestore";
 import { signInWithEmailAndPassword, sendPasswordResetEmail, createUserWithEmailAndPassword, signOut } from "firebase/auth";
-import { auth, db, secondaryAuth } from "../firebase";
+import { auth, db, secondaryAuth, PASSWORD_RESET_ACTION_CODE_SETTINGS } from "../firebase";
 import { authFetch, safeCell } from "../utils";
 
 interface ReportsSettingsViewProps {
@@ -618,7 +618,7 @@ export default function ReportsSettingsView({
       // Dispatch Firebase Auth password reset email so the teacher sets their own password securely
       let resetNote = "";
       try {
-        await sendPasswordResetEmail(secondaryAuth, cleanEmail);
+        await sendPasswordResetEmail(secondaryAuth, cleanEmail, PASSWORD_RESET_ACTION_CODE_SETTINGS);
         resetNote = " A password setup link has been sent to their email.";
       } catch (resetErr: any) {
         resetNote = ` (Could not auto-send reset email: ${resetErr.message}. Use 'Send Reset Link' button.)`;
@@ -651,7 +651,7 @@ export default function ReportsSettingsView({
   const handleSendResetEmail = async (teacher: Teacher) => {
     setResetEmailLoading((prev) => ({ ...prev, [teacher.id]: true }));
     try {
-      await sendPasswordResetEmail(auth, teacher.email);
+      await sendPasswordResetEmail(auth, teacher.email, PASSWORD_RESET_ACTION_CODE_SETTINGS);
       setResetEmailStatus((prev) => ({
         ...prev,
         [teacher.id]: { type: "success", message: `Reset link sent to ${teacher.email}` },

@@ -28,6 +28,11 @@ const BLOCKED_PORTAL_ROLES = new Set(["teacher", "student", "parent"]);
 export const INSTITUTE_OWNER_DENIAL_REASON =
   "Access denied. Please use an Institute Owner account (teachers should use the Teacher Portal).";
 
+export const PASSWORD_RESET_ACTION_CODE_SETTINGS = {
+  url: "https://classetu.netlify.app/reset-password",
+  handleCodeInApp: true,
+};
+
 export async function verifyInstituteAdminAccess(user: User): Promise<{ allowed: boolean; reason?: string }> {
   // 1. Check Firebase Auth custom claims
   try {
