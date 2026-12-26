@@ -1,6 +1,7 @@
 import { initializeApp, getApps } from "firebase/app";
 import { getAuth, User } from "firebase/auth";
 import { getFirestore, doc, getDoc } from "firebase/firestore";
+import { reportError } from "./monitoring";
 
 const firebaseConfig = {
   apiKey: "AIzaSyDFy-odMg7g5XQ1SySv4PlfpVqsRDVr6GI",
@@ -106,6 +107,11 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
     path
   };
   console.error('Firestore Error: ', JSON.stringify(errInfo));
+  reportError(error, {
+    area: "firestore",
+    operation: operationType,
+    path,
+  });
   // Keep app functional during temporary network blips or offline state
   return errInfo;
 }

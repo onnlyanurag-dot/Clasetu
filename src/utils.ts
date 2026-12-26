@@ -52,6 +52,7 @@ export function getInstallmentDueDates(admissionDateStr: string, feesPlan: "quar
 }
 
 import { auth } from "./firebase";
+import { reportError } from "./monitoring";
 
 export async function authFetch(url: string, options: RequestInit = {}): Promise<Response> {
   const token = await auth.currentUser?.getIdToken();
@@ -59,10 +60,28 @@ export async function authFetch(url: string, options: RequestInit = {}): Promise
   if (token) {
     headers.set("Authorization", `Bearer ${token}`);
   }
-  return fetch(url, {
-    ...options,
-    headers,
-  });
+  try {
+    const response = await fetch(url, {
+      ...options,
+      headers,
+    });
+    if (response.status >= 500) {
+      reportError(new Error(`API request failed (${response.status})`), {
+        area: "api",
+        operation: options.method || "GET",
+        path: url.split("?")[0],
+        statusCode: response.status,
+      });
+    }
+    return response;
+  } catch (err) {
+    reportError(err, {
+      area: "api",
+      operation: options.method || "GET",
+      path: url.split("?")[0],
+    });
+    throw err;
+  }
 }
 
 /**
