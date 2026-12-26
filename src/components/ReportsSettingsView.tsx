@@ -599,6 +599,7 @@ export default function ReportsSettingsView({
         instituteId: ownerUser.uid,
         name: cleanName,
         email: cleanEmail,
+        role: "teacher",
         assignedBatches: Array.isArray(tAssignedBatches) ? tAssignedBatches : [],
         createdAt: createdAtIso,
       });
@@ -1135,9 +1136,6 @@ export default function ReportsSettingsView({
                   <h4 className="font-display font-bold text-sm text-slate-800 tracking-tight">
                     Attendance Marked Records ({activeReportDoc.records.length} students)
                   </h4>
-                  <span className="text-[10px] font-mono text-slate-400 uppercase font-bold">
-                    Doc ID: {activeReportDoc.id}
-                  </span>
                 </div>
 
                 <div className="border border-slate-100 rounded-2xl overflow-hidden shadow-sm">
@@ -1670,13 +1668,6 @@ export default function ReportsSettingsView({
                         })}
                       </div>
                     )}
-                  </div>
-
-                  <div className="p-3 bg-emerald-50/60 border border-emerald-100 rounded-xl text-[11px] text-emerald-900 space-y-1">
-                    <p className="font-bold">Secure Auth Provisioning</p>
-                    <p className="text-emerald-800/80">
-                      Accounts are created directly in Firebase Auth via a secondary session so you remain signed in. No passwords are ever stored in Firestore; teachers receive a reset link to set their own password.
-                    </p>
                   </div>
 
                   <button 

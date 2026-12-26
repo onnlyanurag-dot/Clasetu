@@ -274,10 +274,10 @@ export default function AIBatchSchedulerView({
       )}
 
       {/* Roster Database List */}
-      <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-hidden">
+      <div className="bg-white rounded-2xl border border-slate-100 shadow-sm overflow-visible">
         
         {/* Table header for desktop screens, simple summary text */}
-        <div className="p-4 border-b border-slate-100 bg-slate-50/50 flex justify-between items-center text-xs font-bold text-slate-400">
+        <div className="p-4 border-b border-slate-100 bg-slate-50/50 rounded-t-2xl flex justify-between items-center text-xs font-bold text-slate-400">
           <span>Roster (Showing {filteredStudents.length} of {students.length} students)</span>
           <span className="hidden sm:inline">Change Batch Alignment</span>
         </div>
@@ -360,10 +360,11 @@ export default function AIBatchSchedulerView({
                   </div>
 
                   {/* Right: Roster Timing Slot Selector Button with popover */}
-                  <div className="relative self-start sm:self-center">
+                  <div className={`relative self-start sm:self-center ${isDropdownOpen ? "z-40" : ""}`}>
                     
                     {/* The Trigger Button - displaying current assigned batch */}
                     <button
+                      type="button"
                       onClick={() => {
                         if (isUpdating) return;
                         setOpenDropdownId(isDropdownOpen ? null : student.id);
@@ -399,7 +400,7 @@ export default function AIBatchSchedulerView({
 
                     {/* Dropdown Options List Menu */}
                     {isDropdownOpen && (
-                      <div className="absolute right-0 top-11 bg-white border border-slate-100 rounded-xl shadow-xl z-40 w-72 overflow-hidden transform origin-top-right transition-all animate-fade-in py-1.5 divide-y divide-slate-50">
+                      <div className="absolute right-0 top-full mt-1.5 bg-white border border-slate-200 rounded-xl shadow-2xl z-50 w-72 max-h-72 overflow-y-auto transform origin-top-right transition-all animate-fade-in py-1.5 divide-y divide-slate-50">
                         
                         <div className="px-3 py-1.5 text-[9px] uppercase font-black tracking-widest text-slate-400 bg-slate-50/40">
                           Select Timing Slot
@@ -407,6 +408,7 @@ export default function AIBatchSchedulerView({
 
                         {/* Option: Unassigned */}
                         <button
+                          type="button"
                           onClick={() => handleBatchChange(student.id, null)}
                           className={`w-full text-left px-4 py-2.5 hover:bg-rose-50 text-xs font-bold transition-all flex items-center justify-between cursor-pointer ${
                             !student.batchId ? "text-rose-600 bg-rose-50/30" : "text-slate-600"
@@ -422,52 +424,75 @@ export default function AIBatchSchedulerView({
                           {!student.batchId && <Check className="w-4 h-4 text-rose-600" />}
                         </button>
 
-                        {/* Options: All available batches */}
-                        {batches.filter((batch) => {
-                          const bTarget = batch.targetClass || batch.targetGrade;
-                          if (!bTarget) return true;
-                          return formatGrade(bTarget) === formatGrade(student.grade);
-                        }).map((batch) => {
-                          const isCurrent = student.batchId === batch.id;
-                          const count = getBatchEnrollmentCount(batch.id);
-                          const isAtCapacity = count >= batch.capacity;
-                          
-                          // Check if grade matches batch targetGrade to flag recommendations
-                          const gradeMatches = !batch.targetGrade || 
-                            student.grade?.toLowerCase().trim().includes(batch.targetGrade.toLowerCase().trim()) ||
-                            batch.targetGrade.toLowerCase().trim().includes(student.grade?.toLowerCase().trim() || "x");
+                        {/* Options: Grade-matching batches first, with fallback if none match */}
+                        {(() => {
+                          const studentGradeRaw = student.gradeLevel || student.grade;
+                          const matchingBatches = batches.filter((batch) => {
+                            const bTarget = batch.targetClass || batch.targetGrade;
+                            if (!bTarget) return true;
+                            return formatGrade(bTarget) === formatGrade(studentGradeRaw);
+                          });
+                          const displayBatches = matchingBatches.length > 0 ? matchingBatches : batches;
+
+                          if (displayBatches.length === 0) {
+                            return (
+                              <div className="px-4 py-3 text-[11px] text-slate-400 italic">
+                                No batches created yet. Create a batch first in Batches & Timings.
+                              </div>
+                            );
+                          }
 
                           return (
-                            <button
-                              key={batch.id}
-                              onClick={() => handleBatchChange(student.id, batch.id)}
-                              className={`w-full text-left px-4 py-2.5 hover:bg-slate-50 text-xs font-bold transition-all flex items-center justify-between cursor-pointer ${
-                                isCurrent ? "text-emerald-600 bg-emerald-50/20" : "text-slate-700"
-                              }`}
-                            >
-                              <div className="space-y-0.5 min-w-0 flex-1 pr-2">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="truncate">{batch.name}</span>
-                                  {gradeMatches && !isCurrent && (
-                                    <span className="bg-indigo-50 text-indigo-600 text-[8px] font-black uppercase px-1 py-0.2 rounded-sm border border-indigo-100">
-                                      Recommended
-                                    </span>
-                                  )}
+                            <>
+                              {matchingBatches.length === 0 && (
+                                <div className="px-3 py-1.5 text-[9px] uppercase font-bold tracking-wider text-amber-600 bg-amber-50/60">
+                                  No exact match for {formatGrade(studentGradeRaw)} — showing all batches
                                 </div>
+                              )}
+                              {displayBatches.map((batch) => {
+                                const isCurrent = student.batchId === batch.id;
+                                const count = getBatchEnrollmentCount(batch.id);
+                                const isAtCapacity = count >= batch.capacity;
                                 
-                                <span className="block text-[10px] text-slate-400 font-mono font-normal">
-                                  {batch.startTime} - {batch.endTime}
-                                </span>
-                                
-                                <span className={`block text-[9px] font-bold ${isAtCapacity ? "text-rose-500" : "text-emerald-600"}`}>
-                                  Roster occupancy: {count} / {batch.capacity} Cap
-                                </span>
-                              </div>
+                                // Check if grade matches batch targetGrade to flag recommendations
+                                const bTarget = batch.targetClass || batch.targetGrade;
+                                const gradeMatches = !bTarget || formatGrade(bTarget) === formatGrade(studentGradeRaw);
 
-                              {isCurrent && <Check className="w-4 h-4 text-emerald-600 flex-shrink-0" />}
-                            </button>
+                                return (
+                                  <button
+                                    type="button"
+                                    key={batch.id}
+                                    onClick={() => handleBatchChange(student.id, batch.id)}
+                                    className={`w-full text-left px-4 py-2.5 hover:bg-slate-50 text-xs font-bold transition-all flex items-center justify-between cursor-pointer ${
+                                      isCurrent ? "text-emerald-600 bg-emerald-50/20" : "text-slate-700"
+                                    }`}
+                                  >
+                                    <div className="space-y-0.5 min-w-0 flex-1 pr-2">
+                                      <div className="flex items-center gap-1.5">
+                                        <span className="truncate">{batch.name}</span>
+                                        {gradeMatches && !isCurrent && (
+                                          <span className="bg-indigo-50 text-indigo-600 text-[8px] font-black uppercase px-1 py-0.2 rounded-sm border border-indigo-100">
+                                            Recommended
+                                          </span>
+                                        )}
+                                      </div>
+                                      
+                                      <span className="block text-[10px] text-slate-400 font-mono font-normal">
+                                        {batch.startTime} - {batch.endTime}
+                                      </span>
+                                      
+                                      <span className={`block text-[9px] font-bold ${isAtCapacity ? "text-rose-500" : "text-emerald-600"}`}>
+                                        Roster occupancy: {count} / {batch.capacity} Cap
+                                      </span>
+                                    </div>
+
+                                    {isCurrent && <Check className="w-4 h-4 text-emerald-600 flex-shrink-0" />}
+                                  </button>
+                                );
+                              })}
+                            </>
                           );
-                        })}
+                        })()}
 
                       </div>
                     )}

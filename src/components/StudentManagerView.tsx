@@ -25,10 +25,11 @@ import {
   Maximize2
 } from "lucide-react";
 import QRCode from "qrcode";
+import * as XLSX from "xlsx";
 import { Student, Batch, FeeInstallment, AttendanceRecord } from "../types";
 import TimeInput from "./TimeInput";
-import { authFetch, formatGrade, safeCell } from "../utils";
-import { writeBatch, doc } from "firebase/firestore";
+import { authFetch, formatGrade, safeCell, sanitizeImportedText, getInstallmentDueDates } from "../utils";
+import { writeBatch, doc, collection, serverTimestamp } from "firebase/firestore";
 import { auth, db } from "../firebase";
 
 interface StudentManagerViewProps {
@@ -473,15 +474,25 @@ export default function StudentManagerView({
   };
 
   const handleDownloadSampleCSV = () => {
-    const csvContent = "data:text/csv;charset=utf-8,Student Full Name,Class Level,Parent Name,Parent WhatsApp Mobile,Alternate Mobile,School Name,Total Term Fees\n";
-    
-    const encodedUri = encodeURI(csvContent);
+    const headers = [
+      "Student Full Name",
+      "Class Level",
+      "Parent Name",
+      "Parent WhatsApp Mobile",
+      "Alternate Mobile",
+      "School Name",
+      "Total Term Fees"
+    ];
+    const csvContent = `${headers.map(safeCell).join(",")}\n`;
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
-    link.setAttribute("href", encodedUri);
+    link.setAttribute("href", url);
     link.setAttribute("download", "student_bulk_import_template.csv");
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   const handleExportAttendanceCSV = () => {
@@ -517,79 +528,94 @@ export default function StudentManagerView({
     URL.revokeObjectURL(url);
   };
 
-  const parseCSV = (text: string) => {
-    const lines = text.split(/\r?\n/);
-    if (lines.length < 2) return [];
-    
-    // Parse headers
-    const headerLine = lines[0];
-    const splitCSVRow = (rowStr: string) => {
-      const result = [];
-      let current = "";
-      let inQuotes = false;
-      for (let i = 0; i < rowStr.length; i++) {
-        const char = rowStr[i];
-        if (char === '"') {
-          inQuotes = !inQuotes;
-        } else if (char === ',' && !inQuotes) {
-          result.push(current.trim());
-          current = "";
-        } else {
-          current += char;
-        }
-      }
-      result.push(current.trim());
-      return result;
-    };
-
-    const headers = splitCSVRow(headerLine).map(h => h.replace(/^"|"$/g, '').trim());
-    
-    const studentNameIdx = headers.findIndex(h => h.toLowerCase() === "student full name");
-    const classLevelIdx = headers.findIndex(h => h.toLowerCase() === "class level");
-    const parentNameIdx = headers.findIndex(h => h.toLowerCase() === "parent name");
-    const parentMobileIdx = headers.findIndex(h => h.toLowerCase() === "parent whatsapp mobile");
-    const alternateMobileIdx = headers.findIndex(h => h.toLowerCase() === "alternate mobile");
-    const schoolNameIdx = headers.findIndex(h => h.toLowerCase() === "school name");
-    const totalFeesIdx = headers.findIndex(h => h.toLowerCase() === "total term fees");
-
-    if (studentNameIdx === -1 || parentMobileIdx === -1) {
-      throw new Error('Required headers "Student Full Name" and "Parent WhatsApp Mobile" not found in uploaded CSV file. Please make sure to download and use the provided template.');
+  const parseSheetMatrix = (matrix: unknown[][]) => {
+    if (!Array.isArray(matrix) || matrix.length < 2) {
+      throw new Error("The uploaded file must include a header row and at least one student row.");
     }
 
-    const results: any[] = [];
-    for (let i = 1; i < lines.length; i++) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      
-      const cells = splitCSVRow(line).map(c => c.replace(/^"|"$/g, '').trim());
-      if (cells.length === 0) continue;
+    const rawHeaderRow = Array.isArray(matrix[0]) ? matrix[0] : [];
+    const headers = rawHeaderRow.map((h) => sanitizeImportedText(h).toLowerCase());
 
-      const studentName = cells[studentNameIdx] || "";
-      const parentMobile = cells[parentMobileIdx] || "";
+    const studentNameIdx = headers.indexOf("student full name");
+    const classLevelIdx = headers.indexOf("class level");
+    const parentNameIdx = headers.indexOf("parent name");
+    const parentMobileIdx = headers.indexOf("parent whatsapp mobile");
+    const alternateMobileIdx = headers.indexOf("alternate mobile");
+    const schoolNameIdx = headers.indexOf("school name");
+    const totalFeesIdx = headers.indexOf("total term fees");
 
-      // 1. Core Mandatory Fields Check: If a row lacks either of these, skip it safely
-      if (!studentName.trim() || !parentMobile.trim()) {
+    const missingHeaders: string[] = [];
+    if (studentNameIdx === -1) missingHeaders.push('"Student Full Name"');
+    if (parentMobileIdx === -1) missingHeaders.push('"Parent WhatsApp Mobile"');
+    if (missingHeaders.length > 0) {
+      throw new Error(
+        `Missing required column header(s): ${missingHeaders.join(" and ")}. Please download and use the provided template.`
+      );
+    }
+
+    const results: Array<{
+      studentName: string;
+      gradeLevel: string;
+      parentName: string;
+      parentMobile: string;
+      alternateMobile: string;
+      schoolName: string;
+      totalFees: number;
+    }> = [];
+    const rowErrors: string[] = [];
+
+    for (let i = 1; i < matrix.length; i++) {
+      const cells = Array.isArray(matrix[i]) ? matrix[i] : [];
+      const isRowEmpty = cells.every((c) => sanitizeImportedText(c) === "");
+      if (isRowEmpty) continue;
+
+      const rowNum = i + 1;
+      const studentName = sanitizeImportedText(cells[studentNameIdx]);
+      const parentMobileRaw = sanitizeImportedText(cells[parentMobileIdx]);
+      const parentMobileDigits = parentMobileRaw.replace(/\D/g, "");
+
+      if (!studentName || studentName.length < 2) {
+        rowErrors.push(`Row ${rowNum}: "Student Full Name" is missing or too short.`);
+        continue;
+      }
+      if (!parentMobileDigits || parentMobileDigits.length < 10) {
+        rowErrors.push(`Row ${rowNum}: "Parent WhatsApp Mobile" must contain at least 10 digits.`);
         continue;
       }
 
-      // 2. Optional Fields Parsing: default to empty string or 0 for fees
-      const gradeLevel = classLevelIdx !== -1 && cells[classLevelIdx] !== undefined ? cells[classLevelIdx] : "";
-      const parentName = parentNameIdx !== -1 && cells[parentNameIdx] !== undefined ? cells[parentNameIdx] : "";
-      const alternateMobile = alternateMobileIdx !== -1 && cells[alternateMobileIdx] !== undefined ? cells[alternateMobileIdx] : "";
-      const schoolName = schoolNameIdx !== -1 && cells[schoolNameIdx] !== undefined ? cells[schoolNameIdx] : "";
-      const totalFeesRaw = totalFeesIdx !== -1 && cells[totalFeesIdx] !== undefined ? cells[totalFeesIdx] : "0";
-      const totalFees = Number(totalFeesRaw) || 0;
+      const gradeLevel = classLevelIdx !== -1 ? sanitizeImportedText(cells[classLevelIdx]) : "";
+      const parentName = parentNameIdx !== -1 ? sanitizeImportedText(cells[parentNameIdx]) : "";
+      const alternateMobileRaw = alternateMobileIdx !== -1 ? sanitizeImportedText(cells[alternateMobileIdx]) : "";
+      const alternateMobile = alternateMobileRaw.replace(/\D/g, "");
+      const schoolName = schoolNameIdx !== -1 ? sanitizeImportedText(cells[schoolNameIdx]) : "";
+      const totalFeesRaw = totalFeesIdx !== -1 ? sanitizeImportedText(cells[totalFeesIdx]).replace(/,/g, "") : "";
+      let totalFees = 0;
+      if (totalFeesRaw !== "") {
+        const parsedFee = Number(totalFeesRaw);
+        if (!Number.isFinite(parsedFee) || parsedFee < 0) {
+          rowErrors.push(`Row ${rowNum}: "Total Term Fees" must be a non-negative number.`);
+          continue;
+        }
+        totalFees = parsedFee;
+      }
 
       results.push({
         studentName,
         gradeLevel,
         parentName,
-        parentMobile,
+        parentMobile: parentMobileDigits,
         alternateMobile,
         schoolName,
         totalFees
       });
     }
+
+    if (rowErrors.length > 0) {
+      const preview = rowErrors.slice(0, 5).join(" ");
+      const remaining = rowErrors.length > 5 ? ` (and ${rowErrors.length - 5} more issue(s))` : "";
+      throw new Error(`Import rejected due to malformed row(s): ${preview}${remaining}`);
+    }
+
     return results;
   };
 
@@ -608,24 +634,67 @@ export default function StudentManagerView({
       return;
     }
 
+    // Strict client-side file extension & size validation before parsing (no server/Storage upload)
+    const MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024; // 2 MB
+    const allowedExtensions = ["csv", "xlsx", "xls"];
+    const ext = file.name.includes(".") ? file.name.split(".").pop()?.toLowerCase() || "" : "";
+    if (!allowedExtensions.includes(ext)) {
+      setImportError("Unsupported file type. Please upload only .csv, .xlsx, or .xls files.");
+      event.target.value = "";
+      return;
+    }
+    if (file.size === 0) {
+      setImportError("The selected file is empty. Please choose a valid spreadsheet file.");
+      event.target.value = "";
+      return;
+    }
+    if (file.size > MAX_FILE_SIZE_BYTES) {
+      setImportError("File exceeds the 2 MB size limit. Please split the spreadsheet and try again.");
+      event.target.value = "";
+      return;
+    }
+
     setImportError("");
     setImportSuccess("");
     setIsImporting(true);
     setImportingX(0);
+    setImportingY(0);
 
     try {
-      const reader = new FileReader();
-      const fileContentPromise = new Promise<string>((resolve, reject) => {
-        reader.onload = (e) => resolve(e.target?.result as string);
-        reader.onerror = (err) => reject(err);
-        reader.readAsText(file);
+      // Parse strictly client-side in browser memory
+      let workbook: XLSX.WorkBook;
+      if (ext === "csv") {
+        const csvText = await file.text();
+        workbook = XLSX.read(csvText, {
+          type: "string",
+          raw: false,
+          cellFormula: false,
+          cellHTML: false,
+        });
+      } else {
+        const buffer = await file.arrayBuffer();
+        workbook = XLSX.read(buffer, {
+          type: "array",
+          raw: false,
+          cellFormula: false,
+          cellHTML: false,
+        });
+      }
+
+      const firstSheetName = workbook.SheetNames[0];
+      if (!firstSheetName || !workbook.Sheets[firstSheetName]) {
+        throw new Error("No worksheet found inside the uploaded file.");
+      }
+
+      const matrix = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[firstSheetName], {
+        header: 1,
+        raw: false,
+        defval: "",
       });
 
-      const text = await fileContentPromise;
-      const parsedRows = parseCSV(text);
-
+      const parsedRows = parseSheetMatrix(matrix);
       if (parsedRows.length === 0) {
-        throw new Error("No valid student records containing mandatory fields were parsed. Please check your template file rows.");
+        throw new Error("No valid student records found. Please check your file rows and try again.");
       }
 
       const totalRecords = parsedRows.length;
@@ -637,70 +706,133 @@ export default function StudentManagerView({
       }
 
       const selectedBatchObj = batches.find((b) => b.id === selectedImportBatchId) as any;
-      const batchGrade = selectedBatchObj ? (selectedBatchObj.grade || selectedBatchObj.gradeLevel || selectedBatchObj.targetGrade || "") : "";
-
       const newlyImportedStudents: Student[] = [];
+      const createdAtIso = new Date().toISOString();
+      const admissionDateIso = createdAtIso.split("T")[0];
 
-      // Chunk cleanly by 500 records per batch
-      const chunkSize = 500;
-      for (let i = 0; i < parsedRows.length; i += chunkSize) {
-        const chunk = parsedRows.slice(i, i + chunkSize);
-        const batch = writeBatch(db);
+      // Safe Firestore batch chunking capped at 450 total writes per writeBatch (safely below Firestore's 500-writes limit).
+      // Students with fees create 1 student doc + up to 4 quarterly installment docs (5 writes/student => 90 students/batch).
+      // Students without fees create 1 write/student (450 students/batch).
+      const MAX_WRITES_PER_BATCH = 450;
+      const dueDates = getInstallmentDueDates(admissionDateIso, "quarterly");
+      const numInstallments = dueDates.length;
 
-        chunk.forEach((row) => {
-          const studentId = "STD-" + Math.random().toString(36).substr(2, 6).toUpperCase();
-          const studentDocRef = doc(db, "students", studentId);
-          
-          const selectedBatch = selectedBatchObj || {};
-          let rawValue = row.gradeLevel || selectedBatch.class || selectedBatch.classLevel || selectedBatch.targetGrade || selectedBatch.targetClass || selectedBatch.grade || selectedBatch.gradeLevel || "";
-          // Extract only digits from the string
-          let matchNumbers = rawValue.match(/\d+/);
-          let pureGradeNumber = matchNumbers ? matchNumbers[0] : "10"; // Only default to 10 if absolutely no number is found
-          const finalizedGradeString = `Grade ${pureGradeNumber}`; // This guarantees strictly "Grade 10", "Grade 11", "Grade 9"
+      let batch = writeBatch(db);
+      let writesInBatch = 0;
+      let committedCount = 0;
 
-          const studentPayload: Student = {
-            id: studentId,
-            serialNo: studentId,
-            name: row.studentName,
-            gradeLevel: finalizedGradeString,
-            grade: finalizedGradeString, // mapped for legacy/grid rendering support
-            parentName: row.parentName,
-            parentMobile: row.parentMobile,
-            alternateMobile: row.alternateMobile,
-            schoolName: row.schoolName,
-            totalFees: row.totalFees, // explicit requested mapping
-            feesAmount: row.totalFees, // mapped to feesAmount for legacy/fee record details
-            batchId: selectedImportBatchId,
-            instituteId: instituteId,
-            status: "active" as const,
-            // Exclude unrequested fields on import (no Time fields, Description, or Active/Deactivate settings)
-            schoolTiming: "",
-            preferredTuitionTiming: "",
-            reasonForPreferredTiming: "",
-            subjects: [],
-            admissionDate: new Date().toISOString().split("T")[0],
-            feesPlan: "quarterly" as const,
-            createdAt: new Date().toISOString()
-          };
-
-          batch.set(studentDocRef, studentPayload);
-          newlyImportedStudents.push(studentPayload);
-        });
-
-        // Commit batch write
+      const commitCurrentBatch = async () => {
+        if (writesInBatch === 0) return;
         await batch.commit();
+        batch = writeBatch(db);
+        writesInBatch = 0;
+        setImportingX(committedCount);
+      };
 
-        const currentProgress = Math.min(i + chunkSize, totalRecords);
-        setImportingX(currentProgress);
+      for (let i = 0; i < parsedRows.length; i++) {
+        const row = parsedRows[i];
+        const canonicalTotalFee = Math.max(0, Math.round(Number(row.totalFees) || 0));
+        const plannedFeeWrites = canonicalTotalFee > 0 ? numInstallments : 0;
+        const writesForRow = 1 + plannedFeeWrites;
+
+        if (writesInBatch > 0 && writesInBatch + writesForRow > MAX_WRITES_PER_BATCH) {
+          await commitCurrentBatch();
+        }
+
+        const studentDocRef = doc(collection(db, "students"));
+        const studentId = studentDocRef.id;
+        const selectedBatch = selectedBatchObj || {};
+        const rawValue =
+          row.gradeLevel ||
+          selectedBatch.class ||
+          selectedBatch.classLevel ||
+          selectedBatch.targetGrade ||
+          selectedBatch.targetClass ||
+          selectedBatch.grade ||
+          selectedBatch.gradeLevel ||
+          "";
+        const matchNumbers = String(rawValue).match(/\d+/);
+        const pureGradeNumber = matchNumbers ? matchNumbers[0] : "10";
+        const finalizedGradeString = `Grade ${pureGradeNumber}`;
+
+        const studentPayload: Student = {
+          id: studentId,
+          docId: studentId,
+          serialNo: studentId,
+          name: row.studentName,
+          gradeLevel: finalizedGradeString,
+          grade: finalizedGradeString,
+          parentName: row.parentName,
+          parentMobile: row.parentMobile,
+          alternateMobile: row.alternateMobile,
+          schoolName: row.schoolName,
+          totalFee: canonicalTotalFee,
+          totalFees: canonicalTotalFee,
+          feesAmount: canonicalTotalFee,
+          paidAmount: 0,
+          pendingFee: canonicalTotalFee,
+          batchId: selectedImportBatchId,
+          instituteId,
+          status: "active" as const,
+          schoolTiming: "",
+          preferredTuitionTiming: "",
+          reasonForPreferredTiming: "",
+          subjects: [],
+          admissionDate: admissionDateIso,
+          feesPlan: "quarterly" as const,
+          paymentTerms: "quarterly" as const,
+          createdAt: createdAtIso
+        };
+
+        batch.set(studentDocRef, {
+          ...studentPayload,
+          deleted_status: 0,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        });
+        writesInBatch += 1;
+        newlyImportedStudents.push(studentPayload);
+
+        // Layer 6: create accompanying quarterly fees/{feeId} installments so Fees Folder & Billings Ledger update immediately
+        if (canonicalTotalFee > 0) {
+          const baseAmount = Math.floor(canonicalTotalFee / numInstallments);
+          const remainder = canonicalTotalFee - baseAmount * numInstallments;
+
+          for (let instIdx = 1; instIdx <= numInstallments; instIdx++) {
+            const instAmount = instIdx === numInstallments ? baseAmount + remainder : baseAmount;
+            if (instAmount <= 0) continue;
+            const feeDocId = `INST-${studentId}-${instIdx}`;
+            const feeDueDate = dueDates[instIdx - 1] || admissionDateIso;
+            batch.set(doc(db, "fees", feeDocId), {
+              instituteId,
+              studentId,
+              studentName: row.studentName,
+              totalFee: canonicalTotalFee,
+              paymentTerms: "quarterly",
+              installmentNumber: instIdx,
+              amount: instAmount,
+              dueAmount: instAmount,
+              pendingAmount: instAmount,
+              dueDate: feeDueDate,
+              status: "Unpaid",
+              paidAmount: 0,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp()
+            });
+            writesInBatch += 1;
+          }
+        }
+
+        committedCount += 1;
       }
 
-      setImportSuccess("Successfully imported all students!");
+      await commitCurrentBatch();
+
+      setImportSuccess(`Successfully imported ${totalRecords} student${totalRecords === 1 ? "" : "s"} with fee records!`);
       setSelectedImportBatchId("");
-      
-      // Update local state immediately with newly imported students containing classes
+
       if (setStudents) {
         setStudents((prev) => {
-          // Prevent duplicates by checking if ID already exists
           const existingIds = new Set(prev.map((s) => s.id));
           const filteredNew = newlyImportedStudents.filter((s) => !existingIds.has(s.id));
           return [...prev, ...filteredNew];
@@ -710,10 +842,9 @@ export default function StudentManagerView({
       if (onRefreshStudents) {
         await onRefreshStudents();
       }
-
     } catch (err: any) {
-      console.error(err);
-      setImportError(err.message || "An error occurred during CSV parsing or Firestore uploading.");
+      console.error("Bulk import error:", err);
+      setImportError(err.message || "An error occurred while reading the file or saving students.");
     } finally {
       setIsImporting(false);
       event.target.value = "";
@@ -1013,13 +1144,13 @@ export default function StudentManagerView({
                   <ArrowDownToLine className="w-4 h-4 text-slate-500" /> Download Sample CSV Template
                 </button>
                 <p className="text-[11px] text-slate-400 mt-1">
-                  Requires columns exactly named: <code>Student Name</code>, <code>Parent Name</code>, <code>Parent Mobile</code>
+                  Requires columns: <code>Student Full Name</code>, <code>Parent WhatsApp Mobile</code> (optional: <code>Class Level</code>, <code>Parent Name</code>, <code>Alternate Mobile</code>, <code>School Name</code>, <code>Total Term Fees</code>)
                 </p>
               </div>
             </div>
 
             {/* Step 3: File drag and upload */}
-            <div className="space-y-4 col-span-1">
+            <div className="space-y-3 col-span-1">
               <label className="block text-xs font-bold text-slate-500">
                 3. Upload & Import Sheet
               </label>
@@ -1027,29 +1158,33 @@ export default function StudentManagerView({
               <div className="relative">
                 <input
                   type="file"
-                  accept=".csv"
+                  accept=".csv, .xlsx, .xls, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.ms-excel"
                   onChange={handleFileUpload}
                   id="csv-file-upload"
                   className="hidden"
-                  disabled={!selectedImportBatchId}
+                  disabled={!selectedImportBatchId || isImporting}
                 />
                 <label
                   htmlFor="csv-file-upload"
-                  className={`flex flex-col items-center justify-center border-2 border-dashed rounded-2xl p-6 cursor-pointer text-center transition-all ${
-                    !selectedImportBatchId 
+                  className={`flex flex-col items-center justify-center border-2 border-dashed rounded-2xl p-6 text-center transition-all ${
+                    !selectedImportBatchId || isImporting
                       ? "bg-slate-100/50 border-slate-200 cursor-not-allowed opacity-60" 
-                      : "bg-white border-emerald-200 hover:border-emerald-400 hover:bg-emerald-50/10"
+                      : "bg-white border-emerald-200 hover:border-emerald-400 hover:bg-emerald-50/10 cursor-pointer"
                   }`}
                 >
                   <Upload className={`w-8 h-8 mb-2 ${!selectedImportBatchId ? "text-slate-300" : "text-emerald-500"}`} />
                   <span className="text-xs font-bold text-slate-700">
-                    {!selectedImportBatchId ? "Choose target batch first" : "Select CSV / Sheet File"}
+                    {!selectedImportBatchId ? "Choose target batch first" : "Select CSV or Excel File"}
                   </span>
                   <span className="text-[10px] text-slate-400 mt-1">
-                    Accepts only formatted .csv spreadsheet files
+                    Supports .csv, .xlsx, and .xls files (max 2 MB)
                   </span>
                 </label>
               </div>
+
+              <p className="text-[11px] text-slate-500 leading-relaxed">
+                Upload up to 450 students per batch (.csv, .xlsx, or .xls, max 2 MB). Larger lists are automatically saved in batches.
+              </p>
 
               {/* Error & Success States */}
               {importError && (
@@ -1088,8 +1223,15 @@ export default function StudentManagerView({
 
             <div className="bg-slate-50 rounded-2xl p-4 border border-slate-100">
               <p className="text-sm font-bold text-emerald-700 font-mono">
-                Importing student {importingX} out of {importingY}...
+                {importingY > 0
+                  ? `Uploading ${importingX} / ${importingY} students...`
+                  : "Reading & validating spreadsheet..."}
               </p>
+              {importingY > 450 && (
+                <p className="text-[11px] font-medium text-slate-500 mt-1">
+                  Batch {Math.min(Math.floor(importingX / 450) + 1, Math.ceil(importingY / 450))} of {Math.ceil(importingY / 450)}
+                </p>
+              )}
               <div className="w-full bg-slate-200 rounded-full h-2 mt-3 overflow-hidden">
                 <div 
                   className="bg-emerald-600 h-2 rounded-full transition-all duration-300" 
@@ -1531,10 +1673,9 @@ export default function StudentManagerView({
                     </div>
                   </div>
                   <div>
-                    <label className="block text-xs font-bold text-slate-500 mb-2">School Name</label>
+                    <label className="block text-xs font-bold text-slate-500 mb-2">School Name <span className="text-slate-400 font-normal">(Optional)</span></label>
                     <input 
                       type="text" 
-                      required 
                       value={formSchoolName} 
                       onChange={(e) => setFormSchoolName(e.target.value)}
                       placeholder="e.g. St. Xavier's School"
@@ -1806,8 +1947,8 @@ export default function StudentManagerView({
                   </div>
                 </div>
                 <div>
-                  <label className="block text-xs font-bold text-slate-500 mb-2">School Name</label>
-                  <input type="text" required value={formSchoolName} onChange={(e) => setFormSchoolName(e.target.value)} className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none text-slate-800 text-sm" />
+                  <label className="block text-xs font-bold text-slate-500 mb-2">School Name <span className="text-slate-400 font-normal">(Optional)</span></label>
+                  <input type="text" value={formSchoolName} onChange={(e) => setFormSchoolName(e.target.value)} placeholder="e.g. St. Xavier's School" className="w-full px-4 py-2 bg-slate-50 border border-slate-200 rounded-xl focus:outline-none text-slate-800 text-sm" />
                 </div>
               </div>
 
@@ -2009,7 +2150,7 @@ export default function StudentManagerView({
                   <h4 className="font-bold uppercase tracking-wider text-slate-400 text-[10px]">Academic parameters</h4>
                   <div>
                     <p className="text-slate-400">School details</p>
-                    <p className="font-semibold text-slate-700 mt-0.5">{activeViewStudent.schoolName}</p>
+                    <p className="font-semibold text-slate-700 mt-0.5">{activeViewStudent.schoolName || "Not provided"}</p>
                     {activeViewStudent.schoolTiming && (
                       <p className="text-slate-500 italic mt-0.5">Hours: {activeViewStudent.schoolTiming}</p>
                     )}

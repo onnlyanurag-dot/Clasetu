@@ -1000,13 +1000,18 @@ export default function App() {
           deletedCount++;
         }
 
-        // Update existing paid/partially-paid installments with live student info & recalculated pending amounts
+        // Finalize existing paid/partially-paid installments to their actual collected amount (docPaid)
+        // so the remaining unpaid balance (newTotalFee - paidTotal) is NEVER double-counted on both
+        // the old partial split and the newly created unpaid splits.
         const paidInstNumbers = new Set<number>();
         for (const paidDoc of paidDocs) {
           const data = paidDoc.data();
           const docAmount = Number(data.amount) || 0;
-          const docPaid = Number(data.paidAmount) || 0;
-          const docDue = Math.max(0, docAmount - docPaid);
+          const docPaid = Math.max(0, Number(data.paidAmount) || 0);
+          const finalizedAmount = docPaid > 0 ? docPaid : docAmount;
+          const finalizedDue = docPaid > 0 ? 0 : Math.max(0, docAmount - docPaid);
+          const finalizedStatus: FeeInstallment["status"] =
+            docPaid > 0 ? "Paid" : (data.status || "Unpaid");
           const instNum = Number(data.installmentNumber) || 1;
           paidInstNumbers.add(instNum);
 
@@ -1015,8 +1020,10 @@ export default function App() {
             studentName: newName,
             totalFee: newTotalFee,
             paymentTerms: newPlan,
-            dueAmount: docDue,
-            pendingAmount: docDue,
+            amount: finalizedAmount,
+            dueAmount: finalizedDue,
+            pendingAmount: finalizedDue,
+            status: finalizedStatus,
             updatedAt: serverTimestamp()
           });
           updatedCount++;
@@ -1029,11 +1036,11 @@ export default function App() {
             totalFee: newTotalFee,
             paymentTerms: newPlan,
             installmentNumber: instNum,
-            amount: docAmount,
-            dueAmount: docDue,
-            pendingAmount: docDue,
+            amount: finalizedAmount,
+            dueAmount: finalizedDue,
+            pendingAmount: finalizedDue,
             dueDate: data.dueDate || newAdmissionDate,
-            status: data.status || (docDue === 0 ? "Paid" : "Partially Paid"),
+            status: finalizedStatus,
             paidAmount: docPaid,
             paymentDate: data.paymentDate
           });
@@ -1664,6 +1671,9 @@ export default function App() {
       setSubscriptionAlert("Subscription Expired. Please renew to add or modify data.");
       return { success: false, error: "Subscription Expired" };
     }
+    if (instituteData?.isWhatsAppEnabled === false) {
+      return { success: false, error: "WhatsApp alerts are disabled for this institute by the administrator." };
+    }
     const todayDate = new Date().toISOString().split("T")[0];
 
     try {
@@ -1692,6 +1702,9 @@ export default function App() {
     if (isSubscribed === false) {
       setSubscriptionAlert("Subscription Expired. Please renew to add or modify data.");
       return { success: false, error: "Subscription Expired" };
+    }
+    if (instituteData?.isWhatsAppEnabled === false) {
+      return { success: false, error: "WhatsApp alerts are disabled for this institute by the administrator." };
     }
     const absentRecords = attendance.filter((a) => a.date === date && a.status === "Absent");
     let targetStudents = students.filter((s) => absentRecords.some((a) => a.studentId === s.id));
@@ -1780,10 +1793,20 @@ export default function App() {
   // Commit manual batch allocator assignment
   const handleFinalizeSchedule = async (assignments: { studentId: string; batchId: string | null }[]) => {
     const user = auth.currentUser;
-    if (!user) return;
+    if (!user) {
+      throw new Error("Please sign in to update student batch assignments.");
+    }
+
+    const previousStudents = students;
+    const normalizedAssignments = assignments.map((a) => ({
+      studentId: a.studentId,
+      batchId: a.batchId || ""
+    }));
 
     const updatedStudents = students.map((s) => {
-      const match = assignments.find((a) => a.studentId === s.id);
+      const match = normalizedAssignments.find(
+        (a) => a.studentId === s.id || (s.docId && a.studentId === s.docId)
+      );
       if (match) {
         return { ...s, batchId: match.batchId };
       }
@@ -1793,14 +1816,21 @@ export default function App() {
     setStudents(updatedStudents);
 
     try {
-      for (const assignment of assignments) {
-        await updateDoc(doc(db, "students", assignment.studentId), {
-          batchId: assignment.batchId
+      for (const assignment of normalizedAssignments) {
+        const targetStudent = previousStudents.find(
+          (s) => s.id === assignment.studentId || (s.docId && s.docId === assignment.studentId)
+        );
+        const targetDocId = targetStudent?.docId || assignment.studentId;
+        await updateDoc(doc(db, "students", targetDocId), {
+          batchId: assignment.batchId,
+          updatedAt: serverTimestamp()
         });
       }
     } catch (err) {
       console.error("Failed to finalize schedule:", err);
+      setStudents(previousStudents);
       handleFirestoreError(err, OperationType.UPDATE, `students`);
+      throw err;
     }
   };
 
@@ -2162,6 +2192,7 @@ export default function App() {
                onMarkAttendance={handleMarkAttendance}
                 isSubscribed={isSubscribed}
                 onSubscriptionBlocked={() => setSubscriptionAlert("Subscription Expired. Please renew to add or modify data.")}
+                instituteData={instituteData}
              />
            )}
 

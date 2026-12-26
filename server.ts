@@ -806,6 +806,15 @@ export async function createExpressApp() {
 
     let createdUserUid: string | null = null;
     try {
+      if (assignedBatches.length > 0) {
+        const ownedBatchesSnap = await batchesCol().where("instituteId", "==", instituteId).get();
+        const ownedBatchIds = new Set(ownedBatchesSnap.docs.map((d) => d.id));
+        const hasForeignBatch = assignedBatches.some((bid: string) => !ownedBatchIds.has(bid));
+        if (hasForeignBatch) {
+          return res.status(400).json({ error: "One or more assigned batches do not belong to your institute." });
+        }
+      }
+
       // Never accept or store an admin-supplied plaintext password.
       // Create Auth user with an unexposed cryptographically random password; teacher sets real password via reset email.
       const randomPassword = crypto.randomBytes(24).toString("base64url");
@@ -867,9 +876,17 @@ export async function createExpressApp() {
         updates.name = req.body.name.trim();
       }
       if (Array.isArray(req.body?.assignedBatches)) {
-        updates.assignedBatches = req.body.assignedBatches.filter(
+        const nextBatches = req.body.assignedBatches.filter(
           (b: unknown): b is string => typeof b === "string" && b.trim().length > 0
         );
+        if (nextBatches.length > 0) {
+          const ownedBatchesSnap = await batchesCol().where("instituteId", "==", instituteId).get();
+          const ownedBatchIds = new Set(ownedBatchesSnap.docs.map((d) => d.id));
+          if (nextBatches.some((bid: string) => !ownedBatchIds.has(bid))) {
+            return res.status(400).json({ error: "One or more assigned batches do not belong to your institute." });
+          }
+        }
+        updates.assignedBatches = nextBatches;
       }
 
       if (Object.keys(updates).length === 0) {
@@ -952,6 +969,15 @@ export async function createExpressApp() {
     }
 
     try {
+      const requestedBatchId =
+        typeof req.body.batchId === "string" && req.body.batchId.trim() ? req.body.batchId.trim() : null;
+      if (requestedBatchId) {
+        const batchSnap = await batchesCol().doc(requestedBatchId).get();
+        if (!batchSnap.exists || batchSnap.data()?.instituteId !== instituteId) {
+          return res.status(400).json({ error: "Specified batch does not exist in your institute." });
+        }
+      }
+
       // Never accept document IDs from client requests — always generate unique server-side auto-ID and use .create()
       const studentRef = studentsCol().doc();
       const studentId = studentRef.id;
@@ -964,7 +990,7 @@ export async function createExpressApp() {
 
       const newStudent: StudentDoc = {
         instituteId,
-        batchId: req.body.batchId || null,
+        batchId: requestedBatchId,
         serialNo,
         name: req.body.name.trim(),
         parentMobile: String(req.body.parentMobile).trim(),
@@ -1029,13 +1055,24 @@ export async function createExpressApp() {
         return res.status(404).json({ error: `Student ${studentId} not found in this institute` });
       }
 
+      const nextBatchId =
+        req.body.batchId !== undefined && typeof req.body.batchId === "string" && req.body.batchId.trim()
+          ? req.body.batchId.trim()
+          : null;
+      if (nextBatchId) {
+        const batchSnap = await batchesCol().doc(nextBatchId).get();
+        if (!batchSnap.exists || batchSnap.data()?.instituteId !== instituteId) {
+          return res.status(400).json({ error: "Specified batch does not exist in your institute." });
+        }
+      }
+
       const updates: Partial<StudentDoc> = {
         name: req.body.name.trim(),
         parentMobile: String(req.body.parentMobile).trim(),
         parentName: String(req.body.parentName || "").trim(),
         grade: String(req.body.class || req.body.grade || "Grade 10"),
         schoolName: String(req.body.schoolName || "").trim(),
-        batchId: req.body.batchId !== undefined ? req.body.batchId : null,
+        batchId: nextBatchId,
         status: req.body.status || "active",
         updatedAt: new Date().toISOString(),
       };
@@ -1151,28 +1188,32 @@ export async function createExpressApp() {
 
       await bw.commit();
 
-      // Dispatch WhatsApp alerts strictly to Firestore-stored parentMobile for Absent students
+      // Dispatch WhatsApp alerts strictly to Firestore-stored parentMobile for Absent students (only when enabled)
       const dispatchedLogs: NotificationLog[] = [];
-      for (const student of absentStudents) {
-        const mobile = student.parentMobile;
-        if (!mobile || !student.id) continue;
-        const msgText = `Absence Alert: Dear ${student.parentName || "Parent"}, ${student.name} was marked ABSENT today (${date}). Please contact institute management if unexpected.`;
-        const waRes = await sendMetaWhatsAppMessage(mobile, {
-          type: "template",
-          templateName: getWhatsAppEnvConfig().defaultTemplate,
-          languageCode: getWhatsAppEnvConfig().languageCode,
-        });
+      const instSnap = await institutesCol().doc(instituteId).get();
+      const whatsAppEnabled = instSnap.data()?.isWhatsAppEnabled !== false;
+      if (whatsAppEnabled) {
+        for (const student of absentStudents) {
+          const mobile = student.parentMobile;
+          if (!mobile || !student.id) continue;
+          const msgText = `Absence Alert: Dear ${student.parentName || "Parent"}, ${student.name} was marked ABSENT today (${date}). Please contact institute management if unexpected.`;
+          const waRes = await sendMetaWhatsAppMessage(mobile, {
+            type: "template",
+            templateName: getWhatsAppEnvConfig().defaultTemplate,
+            languageCode: getWhatsAppEnvConfig().languageCode,
+          });
 
-        dispatchedLogs.push({
-          id: generateId("LOG"),
-          studentId: student.id,
-          type: "absent_alert",
-          recipientMobile: maskMobile(mobile),
-          text: msgText,
-          sentAt: new Date().toISOString(),
-          status: waRes.success ? "Sent" : "Failed",
-          medium: "WhatsApp",
-        });
+          dispatchedLogs.push({
+            id: generateId("LOG"),
+            studentId: student.id,
+            type: "absent_alert",
+            recipientMobile: maskMobile(mobile),
+            text: msgText,
+            sentAt: new Date().toISOString(),
+            status: waRes.success ? "Sent" : "Failed",
+            medium: "WhatsApp",
+          });
+        }
       }
 
       if (dispatchedLogs.length > 0) {
@@ -1225,6 +1266,12 @@ export async function createExpressApp() {
       }
 
       const instSnap = await institutesCol().doc(instituteId).get();
+      if (instSnap.data()?.isWhatsAppEnabled === false) {
+        return res.status(403).json({
+          success: false,
+          error: "WhatsApp alerts are disabled for this institute by the administrator.",
+        });
+      }
       const instName = String(instSnap.data()?.name || "ClasSetu");
       const targetDate = typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date)
         ? date
@@ -1301,6 +1348,12 @@ export async function createExpressApp() {
 
     try {
       const instSnap = await institutesCol().doc(instituteId).get();
+      if (instSnap.data()?.isWhatsAppEnabled === false) {
+        return res.status(403).json({
+          success: false,
+          error: "WhatsApp alerts are disabled for this institute by the administrator.",
+        });
+      }
       const instName = String(instSnap.data()?.name || "ClasSetu");
       const targetDate = typeof req.body?.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date)
         ? req.body.date
@@ -1484,6 +1537,12 @@ export async function createExpressApp() {
       }
 
       const instSnap = await institutesCol().doc(instituteId).get();
+      if (instSnap.data()?.isWhatsAppEnabled === false) {
+        return res.status(403).json({
+          success: false,
+          error: "WhatsApp alerts are disabled for this institute by the administrator.",
+        });
+      }
       const instName = String(instSnap.data()?.name || "ClasSetu");
       const msg = dueAmount > 0
         ? `Fee Due Alert: Hello ${student.parentName || "Parent"}, ${student.name} has a pending fee installment of ₹${dueAmount}${dueDate ? ` due on ${dueDate}` : ""}. Please settle at ${instName}.`

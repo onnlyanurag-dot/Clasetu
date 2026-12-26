@@ -9,13 +9,10 @@ import {
   Calendar,
   Send,
   ExternalLink,
-  Edit3,
   Clock,
   CheckCircle2,
   XCircle,
   RefreshCw,
-  Sparkles,
-  ShieldCheck,
   ChevronDown,
   UserCheck,
   UserX
@@ -58,6 +55,8 @@ export default function WhatsAppCenterView({
   onSubscriptionBlocked,
   instituteData
 }: WhatsAppCenterViewProps) {
+  const isWhatsAppEnabled = instituteData?.isWhatsAppEnabled ?? true;
+
   // Today's Date formatted YYYY-MM-DD
   const todayStr = useMemo(() => new Date().toISOString().split("T")[0], []);
   
@@ -66,11 +65,9 @@ export default function WhatsAppCenterView({
   const [selectedBatchId, setSelectedBatchId] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState("");
 
-  // Template editor state
-  const [isTemplateEditorOpen, setIsTemplateEditorOpen] = useState(false);
-  const [templateText, setTemplateText] = useState(
-    "Respected Parent, your child {student_name} was marked ABSENT today ({date}) for {batch_name} at {institute_name}. Kindly let us know the reason for absence."
-  );
+  // Default absent message template
+  const templateText =
+    "Respected Parent, your child {student_name} was marked ABSENT today ({date}) for {batch_name} at {institute_name}. Kindly let us know the reason for absence.";
 
   // Quick Attendance Marker state
   const [isQuickMarkerOpen, setIsQuickMarkerOpen] = useState(false);
@@ -168,6 +165,11 @@ export default function WhatsAppCenterView({
 
   // Handle single WhatsApp send via API
   const handleSendSingleApi = async (student: Student) => {
+    if (!isWhatsAppEnabled) {
+      setActionError("WhatsApp alerts are disabled for this institute by the administrator.");
+      setTimeout(() => setActionError(""), 5000);
+      return;
+    }
     if (isSubscribed === false) {
       onSubscriptionBlocked?.();
       return;
@@ -223,6 +225,11 @@ export default function WhatsAppCenterView({
 
   // Handle bulk WhatsApp send to all absent students
   const handleSendBulkApi = async () => {
+    if (!isWhatsAppEnabled) {
+      setActionError("WhatsApp alerts are disabled for this institute by the administrator.");
+      setTimeout(() => setActionError(""), 5000);
+      return;
+    }
     if (isSubscribed === false) {
       onSubscriptionBlocked?.();
       return;
@@ -312,33 +319,6 @@ export default function WhatsAppCenterView({
   return (
     <div className="space-y-6">
       
-      {/* Policy restriction badge banner */}
-      <div className="bg-emerald-50 border border-emerald-200 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-xs">
-        <div className="flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow-sm">
-            <ShieldCheck className="w-5 h-5" />
-          </div>
-          <div>
-            <h4 className="font-display font-extrabold text-sm text-emerald-950 flex items-center gap-1.5">
-              <span>Absentee WhatsApp Notification Desk</span>
-              <span className="text-[10px] bg-emerald-100 text-emerald-800 font-bold px-2 py-0.5 rounded-full uppercase tracking-wider">
-                Absent Students Only
-              </span>
-            </h4>
-            <p className="text-xs text-emerald-800 font-medium mt-0.5">
-              WhatsApp communication is strictly restricted to notify parents when their child is absent. No spam broadcasts.
-            </p>
-          </div>
-        </div>
-        <button
-          onClick={() => setIsTemplateEditorOpen(!isTemplateEditorOpen)}
-          className="px-3.5 py-1.5 bg-white hover:bg-emerald-100/50 text-emerald-800 border border-emerald-300 font-bold text-xs rounded-xl flex items-center gap-1.5 transition-all cursor-pointer shrink-0 self-start sm:self-auto"
-        >
-          <Edit3 className="w-3.5 h-3.5 text-emerald-600" />
-          {isTemplateEditorOpen ? "Hide Message Template" : "Customize Message"}
-        </button>
-      </div>
-
       {/* Alert Banners */}
       {actionSuccess && (
         <div className="p-4 bg-emerald-500 text-white rounded-2xl text-xs font-bold flex items-center gap-2 shadow-lg animate-fade-in">
@@ -352,38 +332,14 @@ export default function WhatsAppCenterView({
           <span>{actionError}</span>
         </div>
       )}
-
-      {/* Template Editor Drawer (if opened) */}
-      {isTemplateEditorOpen && (
-        <div className="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm space-y-4 animate-fade-in">
-          <div className="flex justify-between items-center">
-            <h3 className="font-display font-extrabold text-slate-800 text-sm flex items-center gap-2">
-              <Sparkles className="w-4 h-4 text-emerald-600" />
-              Customize Absent WhatsApp Template
-            </h3>
-            <span className="text-[11px] text-slate-400 font-mono">Real-time Dynamic Variables</span>
-          </div>
+      {!isWhatsAppEnabled && (
+        <div className="p-4 bg-slate-100 border border-slate-300 text-slate-700 rounded-2xl text-xs font-semibold flex items-start gap-3">
+          <AlertTriangle className="w-4 h-4 text-slate-500 shrink-0 mt-0.5" />
           <div>
-            <textarea
-              rows={3}
-              value={templateText}
-              onChange={(e) => setTemplateText(e.target.value)}
-              className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-              placeholder="Draft your absentee alert message..."
-            />
-          </div>
-          <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-            <span className="font-bold text-slate-400 uppercase tracking-wider">Available Tags:</span>
-            {["{student_name}", "{parent_name}", "{batch_name}", "{date}", "{institute_name}"].map((tag) => (
-              <button
-                key={tag}
-                type="button"
-                onClick={() => setTemplateText(prev => prev + " " + tag)}
-                className="px-2 py-0.5 bg-slate-100 hover:bg-emerald-50 text-slate-700 hover:text-emerald-700 font-mono font-bold rounded-md border border-slate-200 cursor-pointer transition-colors"
-              >
-                {tag}
-              </button>
-            ))}
+            <p className="font-bold text-slate-800">WhatsApp Absentee Alerts Disabled</p>
+            <p className="text-[11px] text-slate-500 mt-0.5">
+              WhatsApp notifications are currently turned off by the administrator. Sending actions are paused and will re-enable automatically once turned back on.
+            </p>
           </div>
         </div>
       )}
@@ -468,17 +424,23 @@ export default function WhatsAppCenterView({
 
           <button
             onClick={handleSendBulkApi}
-            disabled={isSendingBulk || absentStudents.length === 0}
-            className={`px-4 py-2 font-bold text-xs rounded-xl flex items-center gap-2 transition-all cursor-pointer shadow-sm ${
-              absentStudents.length > 0 && !isSendingBulk
-                ? "bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-100"
+            disabled={!isWhatsAppEnabled || isSendingBulk || absentStudents.length === 0}
+            className={`px-4 py-2 font-bold text-xs rounded-xl flex items-center gap-2 transition-all shadow-sm ${
+              isWhatsAppEnabled && absentStudents.length > 0 && !isSendingBulk
+                ? "bg-emerald-600 hover:bg-emerald-700 text-white shadow-emerald-100 cursor-pointer"
                 : "bg-slate-200 text-slate-400 cursor-not-allowed"
             }`}
+            title={!isWhatsAppEnabled ? "WhatsApp alerts are disabled by the administrator" : undefined}
           >
             {isSendingBulk ? (
               <>
                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />
                 Sending WhatsApp Alerts...
+              </>
+            ) : !isWhatsAppEnabled ? (
+              <>
+                <MessageCircle className="w-3.5 h-3.5" />
+                WhatsApp Disabled
               </>
             ) : (
               <>
@@ -646,37 +608,49 @@ export default function WhatsAppCenterView({
 
                       {/* Action Buttons for this Absent Student */}
                       <div className="flex items-center gap-2 shrink-0 self-end sm:self-center">
-                        {/* 1-Click WhatsApp Parent Link */}
-                        <a
-                          href={waLink}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl flex items-center gap-1.5 transition-all shadow-xs"
-                          title="Open WhatsApp chat with prefilled absence notice"
-                        >
-                          <MessageCircle className="w-3.5 h-3.5" />
-                          Chat on WhatsApp
-                          <ExternalLink className="w-3 h-3 opacity-80" />
-                        </a>
+                        {isWhatsAppEnabled ? (
+                          <>
+                            {/* 1-Click WhatsApp Parent Link */}
+                            <a
+                              href={waLink}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl flex items-center gap-1.5 transition-all shadow-xs"
+                              title="Open WhatsApp chat with prefilled absence notice"
+                            >
+                              <MessageCircle className="w-3.5 h-3.5" />
+                              Chat on WhatsApp
+                              <ExternalLink className="w-3 h-3 opacity-80" />
+                            </a>
 
-                        {/* Send via API */}
-                        <button
-                          onClick={() => handleSendSingleApi(student)}
-                          disabled={isSendingThis || !mobile}
-                          className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
-                            isSent 
-                              ? "bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200" 
-                              : "bg-slate-900 hover:bg-slate-800 text-white shadow-xs"
-                          } ${!mobile ? "opacity-50 cursor-not-allowed" : ""}`}
-                          title="Trigger automated WhatsApp template message"
-                        >
-                          {isSendingThis ? (
-                            <RefreshCw className="w-3 h-3 animate-spin" />
-                          ) : (
-                            <Send className="w-3 h-3" />
-                          )}
-                          {isSent ? "Resend API" : "Send API"}
-                        </button>
+                            {/* Send via API */}
+                            <button
+                              onClick={() => handleSendSingleApi(student)}
+                              disabled={isSendingThis || !mobile}
+                              className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer ${
+                                isSent 
+                                  ? "bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200" 
+                                  : "bg-slate-900 hover:bg-slate-800 text-white shadow-xs"
+                              } ${!mobile ? "opacity-50 cursor-not-allowed" : ""}`}
+                              title="Trigger automated WhatsApp template message"
+                            >
+                              {isSendingThis ? (
+                                <RefreshCw className="w-3 h-3 animate-spin" />
+                              ) : (
+                                <Send className="w-3 h-3" />
+                              )}
+                              {isSent ? "Resend API" : "Send API"}
+                            </button>
+                          </>
+                        ) : (
+                          <span
+                            className="px-3 py-2 bg-slate-100 border border-slate-200 text-slate-400 font-bold text-xs rounded-xl flex items-center gap-1.5 cursor-not-allowed"
+                            title="WhatsApp alerts are disabled by the administrator"
+                          >
+                            <MessageCircle className="w-3.5 h-3.5" />
+                            WhatsApp Disabled
+                          </span>
+                        )}
                       </div>
 
                     </div>
@@ -685,21 +659,6 @@ export default function WhatsAppCenterView({
               </div>
             )}
 
-          </div>
-
-          {/* Real-time Smartphone Preview Card */}
-          <div className="bg-slate-900 text-white rounded-2xl p-5 border border-slate-800 shadow-sm flex flex-col sm:flex-row items-center gap-5">
-            <div className="w-12 h-12 rounded-2xl bg-emerald-600/30 border border-emerald-500/30 flex items-center justify-center shrink-0 text-emerald-400">
-              <MessageCircle className="w-6 h-6" />
-            </div>
-            <div className="flex-1 space-y-1 text-center sm:text-left">
-              <h4 className="font-display font-extrabold text-sm text-slate-100">
-                Live Absence WhatsApp Preview
-              </h4>
-              <p className="text-xs text-slate-400 font-sans italic bg-slate-800/80 p-3 rounded-xl border border-slate-700/60 leading-relaxed">
-                "{formatAbsentMessage(filteredAbsentStudents[0] || eligibleStudents[0] || { name: "Rahul Kumar", parentName: "Sunil Kumar", id: "STU-101", batchId: null } as any)}"
-              </p>
-            </div>
           </div>
         </div>
 

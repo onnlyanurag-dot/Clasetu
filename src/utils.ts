@@ -75,6 +75,19 @@ export function safeCell(val: unknown): string {
 }
 
 /**
+ * Strips leading spreadsheet formula trigger characters (=, +, -, @, tab, CR)
+ * from imported CSV/Excel cell values before saving to Firestore.
+ */
+export function sanitizeImportedText(val: unknown): string {
+  if (val === null || val === undefined) return "";
+  let s = String(val).trim();
+  while (/^[=+\-@\t\r]/.test(s)) {
+    s = s.replace(/^[=+\-@\t\r]+/, "").trim();
+  }
+  return s;
+}
+
+/**
  * Escapes HTML special characters before interpolating into HTML strings.
  */
 export function escapeHtml(val: unknown): string {
