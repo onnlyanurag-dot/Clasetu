@@ -1,6 +1,6 @@
 import { initializeApp, getApps, cert, type App } from "firebase-admin/app";
 import { getAuth } from "firebase-admin/auth";
-import { Resend } from "resend";
+import nodemailer from "nodemailer";
 
 const RESET_PAGE_URL = "https://classetu.netlify.app/reset-password";
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -153,9 +153,10 @@ export const handler = async (event: NetlifyEvent): Promise<NetlifyResponse> => 
     return jsonResponse(400, { error: "Please provide a valid email address." });
   }
 
-  const resendApiKey = (process.env.RESEND_API_KEY || "").trim();
-  if (!resendApiKey) {
-    console.error("[send-reset-email] RESEND_API_KEY is not configured.");
+  const gmailUser = (process.env.GMAIL_USER || "").trim();
+  const gmailAppPassword = (process.env.GMAIL_APP_PASSWORD || "").trim();
+  if (!gmailUser || !gmailAppPassword) {
+    console.error("[send-reset-email] GMAIL_USER or GMAIL_APP_PASSWORD is not configured.");
     return jsonResponse(500, { error: "Email service is not configured." });
   }
 
@@ -171,20 +172,21 @@ export const handler = async (event: NetlifyEvent): Promise<NetlifyResponse> => 
     }
 
     const customResetLink = `${RESET_PAGE_URL}?mode=resetPassword&oobCode=${encodeURIComponent(oobCode)}`;
-    const resend = new Resend(resendApiKey);
+    const transporter = nodemailer.createTransport({
+      service: "gmail",
+      auth: {
+        user: gmailUser,
+        pass: gmailAppPassword,
+      },
+    });
 
-    const { error: sendError } = await resend.emails.send({
-      from: "ClasSetu <onboarding@resend.dev>",
-      to: [email],
+    await transporter.sendMail({
+      from: `ClasSetu <${gmailUser}>`,
+      to: email,
       subject: "Reset your ClasSetu password",
       html: buildResetEmailHtml(customResetLink, email),
       text: `Reset your ClasSetu password\n\nWe received a request to reset the password for ${email}.\n\nOpen this link to set a new password:\n${customResetLink}\n\nIf you did not request this, you can safely ignore this email.`,
     });
-
-    if (sendError) {
-      console.error("[send-reset-email] Resend API error:", sendError.message);
-      return jsonResponse(500, { error: "Failed to send password reset email." });
-    }
 
     return jsonResponse(200, { success: true });
   } catch (err: any) {
