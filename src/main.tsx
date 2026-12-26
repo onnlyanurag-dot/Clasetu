@@ -3,10 +3,14 @@ import { createRoot } from "react-dom/client";
 import * as Sentry from "@sentry/react";
 import { AlertTriangle, RefreshCw } from "lucide-react";
 import App from "./App.tsx";
+import ResetPasswordPage from "./components/ResetPasswordPage.tsx";
 import { initSentry } from "./monitoring.ts";
 import "./index.css";
 
 initSentry();
+
+const normalizedPath = window.location.pathname.replace(/\/+$/, "") || "/";
+const isResetPasswordRoute = normalizedPath === "/reset-password";
 
 function CrashFallback() {
   return (
@@ -39,7 +43,7 @@ function CrashFallback() {
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <Sentry.ErrorBoundary fallback={<CrashFallback />}>
-      <App />
+      {isResetPasswordRoute ? <ResetPasswordPage /> : <App />}
     </Sentry.ErrorBoundary>
   </StrictMode>
 );
