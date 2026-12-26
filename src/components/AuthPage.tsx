@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from "react";
 import { KeyRound, ShieldAlert, CheckCircle2, Lock, Mail, ChevronRight, CornerDownRight, Eye, EyeOff } from "lucide-react";
-import { signInWithEmailAndPassword, sendPasswordResetEmail, signOut } from "firebase/auth";
-import { auth, verifyInstituteAdminAccess, INSTITUTE_OWNER_DENIAL_REASON, PASSWORD_RESET_ACTION_CODE_SETTINGS } from "../firebase";
+import { signInWithEmailAndPassword, signOut } from "firebase/auth";
+import { auth, verifyInstituteAdminAccess, INSTITUTE_OWNER_DENIAL_REASON, requestPasswordResetEmail } from "../firebase";
 
 interface AuthPageProps {
   onLoginSuccess: (adminUser: { email: string; name: string }) => void;
@@ -81,7 +81,7 @@ export default function AuthPage({ onLoginSuccess, externalError, onClearExterna
     setLoading(true);
 
     try {
-      await sendPasswordResetEmail(auth, email, PASSWORD_RESET_ACTION_CODE_SETTINGS);
+      await requestPasswordResetEmail(email);
       setSuccess("A password reset link has been dispatched to your email address!");
     } catch (err: any) {
       setError(err.message || "Failed to submit password reset request.");

@@ -33,6 +33,23 @@ export const PASSWORD_RESET_ACTION_CODE_SETTINGS = {
   handleCodeInApp: true,
 };
 
+/**
+ * Triggers a custom ClasSetu-branded password reset email via the Netlify serverless function.
+ */
+export async function requestPasswordResetEmail(email: string): Promise<void> {
+  const cleanEmail = email.trim().toLowerCase();
+  const res = await fetch("/.netlify/functions/send-reset-email", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: cleanEmail }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data?.success !== true) {
+    throw new Error(data?.error || "Failed to send password reset email.");
+  }
+}
+
 export async function verifyInstituteAdminAccess(user: User): Promise<{ allowed: boolean; reason?: string }> {
   // 1. Check Firebase Auth custom claims
   try {
