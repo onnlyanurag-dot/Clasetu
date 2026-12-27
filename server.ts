@@ -1,11 +1,10 @@
 import express from "express";
 import path from "path";
 import crypto from "crypto";
-import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
-import { initializeApp, getApps, cert } from "firebase-admin/app";
-import { getAuth, DecodedIdToken } from "firebase-admin/auth";
-import { getFirestore, FieldValue } from "firebase-admin/firestore";
+import { initializeApp, getApps, cert, type App } from "firebase-admin/app";
+import { getAuth, type Auth, type DecodedIdToken } from "firebase-admin/auth";
+import { initializeFirestore, getFirestore, FieldValue, type Firestore } from "firebase-admin/firestore";
 import rateLimit from "express-rate-limit";
 
 dotenv.config();
@@ -13,40 +12,86 @@ dotenv.config();
 const PORT = 3000;
 const FIREBASE_PROJECT_ID = process.env.FIREBASE_PROJECT_ID || "class-setu-2b8e4";
 
+function normalizePrivateKey(raw: string): string {
+  let key = raw.trim();
+  if ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'"))) {
+    key = key.slice(1, -1);
+  }
+  return key.replace(/\\n/g, "\n");
+}
+
 // ==========================================
 // 1. FIREBASE ADMIN SDK INITIALIZATION
 // ==========================================
-if (!getApps().length) {
+let adminApp: App;
+let adminInitError: string | null = null;
+
+function initFirebaseAdminApp(): App {
+  const existing = getApps()[0];
+  if (existing) {
+    return existing;
+  }
+
   if (process.env.FIREBASE_SERVICE_ACCOUNT) {
     try {
       const sa = JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT);
-      initializeApp({
-        credential: cert(sa),
-        projectId: sa.project_id || FIREBASE_PROJECT_ID,
+      const projectId = String(sa.project_id || FIREBASE_PROJECT_ID).trim();
+      if (!sa.client_email || !sa.private_key) {
+        throw new Error("FIREBASE_SERVICE_ACCOUNT is missing client_email or private_key.");
+      }
+      const app = initializeApp({
+        credential: cert({
+          ...sa,
+          projectId,
+          privateKey: normalizePrivateKey(String(sa.private_key)),
+        }),
+        projectId,
       });
       console.log("[Firebase Admin] Initialized with FIREBASE_SERVICE_ACCOUNT credential");
+      return app;
     } catch (e: any) {
-      console.error("[Firebase Admin] Failed parsing FIREBASE_SERVICE_ACCOUNT:", e.message);
-      initializeApp({ projectId: FIREBASE_PROJECT_ID });
+      adminInitError = e?.message || "Failed parsing FIREBASE_SERVICE_ACCOUNT";
+      console.error("[Firebase Admin] Failed parsing FIREBASE_SERVICE_ACCOUNT:", adminInitError);
+      return initializeApp({ projectId: FIREBASE_PROJECT_ID });
     }
-  } else if (process.env.FIREBASE_PRIVATE_KEY && process.env.FIREBASE_CLIENT_EMAIL) {
-    initializeApp({
-      credential: cert({
+  }
+
+  if (process.env.FIREBASE_PRIVATE_KEY && process.env.FIREBASE_CLIENT_EMAIL) {
+    try {
+      const app = initializeApp({
+        credential: cert({
+          projectId: FIREBASE_PROJECT_ID,
+          clientEmail: process.env.FIREBASE_CLIENT_EMAIL.trim(),
+          privateKey: normalizePrivateKey(process.env.FIREBASE_PRIVATE_KEY),
+        }),
         projectId: FIREBASE_PROJECT_ID,
-        clientEmail: process.env.FIREBASE_CLIENT_EMAIL,
-        privateKey: (process.env.FIREBASE_PRIVATE_KEY || "").replace(/\\n/g, "\n"),
-      }),
-      projectId: FIREBASE_PROJECT_ID,
-    });
-    console.log("[Firebase Admin] Initialized with FIREBASE_CLIENT_EMAIL & FIREBASE_PRIVATE_KEY");
-  } else {
-    initializeApp({ projectId: FIREBASE_PROJECT_ID });
-    console.log(`[Firebase Admin] Initialized with projectId: ${FIREBASE_PROJECT_ID}`);
+      });
+      console.log("[Firebase Admin] Initialized with FIREBASE_CLIENT_EMAIL & FIREBASE_PRIVATE_KEY");
+      return app;
+    } catch (e: any) {
+      adminInitError = e?.message || "Failed initializing Firebase Admin cert";
+      console.error("[Firebase Admin] Failed initializing cert credentials:", adminInitError);
+      return initializeApp({ projectId: FIREBASE_PROJECT_ID });
+    }
+  }
+
+  console.log(`[Firebase Admin] Initialized with projectId: ${FIREBASE_PROJECT_ID}`);
+  return initializeApp({ projectId: FIREBASE_PROJECT_ID });
+}
+
+function initAdminFirestore(app: App): Firestore {
+  try {
+    // preferRest avoids gRPC/proto cold-start failures in Netlify/Lambda serverless functions
+    return initializeFirestore(app, { preferRest: true });
+  } catch (e: any) {
+    console.warn("[Firebase Admin] initializeFirestore fallback to getFirestore:", e?.message || e);
+    return getFirestore(app);
   }
 }
 
-export const adminAuth = getAuth();
-export const firestore = getFirestore();
+adminApp = initFirebaseAdminApp();
+export const adminAuth: Auth = getAuth(adminApp);
+export const firestore: Firestore = initAdminFirestore(adminApp);
 
 // ==========================================
 // 2. STRICT 6-LAYER SCHEMAS & INTERFACES
@@ -174,11 +219,26 @@ function isValidDocId(id: unknown): id is string {
   );
 }
 
+function getSafeClientIp(req: express.Request): string {
+  const nfIp = req.headers["x-nf-client-connection-ip"];
+  if (typeof nfIp === "string" && nfIp.trim()) return nfIp.trim();
+  const xff = req.headers["x-forwarded-for"];
+  if (typeof xff === "string" && xff.trim()) {
+    const first = xff.split(",")[0]?.trim();
+    if (first) return first;
+  }
+  return req.ip || "unknown";
+}
+
 const transferLookupLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 20,
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { ip: false, trustProxy: false, xForwardedForHeader: false, keyGeneratorIpFallback: false },
+  keyGenerator: (req: AuthenticatedRequest) => {
+    return req.instituteId || req.user?.uid || getSafeClientIp(req);
+  },
   message: { error: "Too many transfer lookup attempts. Please wait a minute and try again." },
 });
 
@@ -415,6 +475,8 @@ const generalLimiter = rateLimit({
   max: 300,
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { ip: false, trustProxy: false, xForwardedForHeader: false, keyGeneratorIpFallback: false },
+  keyGenerator: (req: express.Request) => getSafeClientIp(req),
   message: { error: "Rate limit exceeded. Too many requests, please try again in 15 minutes." },
 });
 
@@ -423,6 +485,8 @@ const sensitiveLimiter = rateLimit({
   max: 30,
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { ip: false, trustProxy: false, xForwardedForHeader: false, keyGeneratorIpFallback: false },
+  keyGenerator: (req: express.Request) => getSafeClientIp(req),
   message: { error: "Too many requests to this sensitive endpoint. Please try again later." },
 });
 
@@ -431,6 +495,8 @@ const writeLimiter = rateLimit({
   max: 60,
   standardHeaders: true,
   legacyHeaders: false,
+  validate: { ip: false, trustProxy: false, xForwardedForHeader: false, keyGeneratorIpFallback: false },
+  keyGenerator: (req: express.Request) => getSafeClientIp(req),
   message: { error: "Rate limit exceeded for write operations. Please slow down." },
 });
 
@@ -441,9 +507,9 @@ const whatsappLimiter = rateLimit({
   max: 30,
   standardHeaders: true,
   legacyHeaders: false,
-  validate: { keyGeneratorIpFallback: false },
+  validate: { ip: false, trustProxy: false, xForwardedForHeader: false, keyGeneratorIpFallback: false },
   keyGenerator: (req: AuthenticatedRequest) => {
-    return req.instituteId || req.user?.uid || req.ip || "unknown";
+    return req.instituteId || req.user?.uid || getSafeClientIp(req);
   },
   message: { error: "WhatsApp rate limit exceeded for your institute. Please wait a minute before sending more alerts." },
 });
@@ -468,10 +534,19 @@ export const authenticateFirebaseUser = async (
     return res.status(401).json({ error: "Unauthorized: Token missing in Bearer header" });
   }
 
+  let decodedToken: DecodedIdToken;
   try {
-    const decodedToken = await adminAuth.verifyIdToken(token);
+    decodedToken = await adminAuth.verifyIdToken(token);
     req.user = decodedToken;
+  } catch (error: any) {
+    console.error("[Auth Middleware] Firebase ID Token verification failed:", error?.code || error?.message || error);
+    return res.status(401).json({
+      error: "Unauthorized: Invalid or expired Firebase ID token",
+      details: error?.code || "auth/invalid-token",
+    });
+  }
 
+  try {
     const claimRole = String(decodedToken.role || "").trim().toLowerCase();
     if (claimRole === "teacher") {
       req.role = "teacher";
@@ -507,10 +582,14 @@ export const authenticateFirebaseUser = async (
 
     next();
   } catch (error: any) {
-    console.error("[Auth Middleware] Firebase ID Token verification failed:", error.message);
-    return res.status(401).json({
-      error: "Unauthorized: Invalid or expired Firebase ID token",
-      details: error.code || "auth/invalid-token",
+    console.error("[Auth Middleware] Role/profile Firestore lookup failed:", {
+      uid: decodedToken.uid,
+      code: error?.code,
+      message: error?.message || String(error),
+    });
+    return res.status(503).json({
+      error: "Unable to verify account profile right now. Please try again.",
+      code: "AUTH_PROFILE_LOOKUP_ERROR",
     });
   }
 };
@@ -1700,8 +1779,14 @@ export async function createExpressApp() {
         },
       });
     } catch (err: any) {
-      console.error(`[Transfer Lookup] Error for ${callerInstituteId}:`, err.message);
-      return res.status(500).json({ error: "Failed to look up student record." });
+      console.error(`[Transfer Lookup] Error for ${callerInstituteId}:`, {
+        code: err?.code,
+        message: err?.message || String(err),
+      });
+      return res.status(500).json({
+        error: "Failed to look up student record.",
+        code: "TRANSFER_LOOKUP_ERROR",
+      });
     }
   });
 
@@ -1759,8 +1844,14 @@ export async function createExpressApp() {
         status: "PENDING",
       });
     } catch (err: any) {
-      console.error(`[Transfer Request] Error for ${toInstituteId}:`, err.message);
-      return res.status(500).json({ error: "Failed to submit transfer request." });
+      console.error(`[Transfer Request] Error for ${toInstituteId}:`, {
+        code: err?.code,
+        message: err?.message || String(err),
+      });
+      return res.status(500).json({
+        error: "Failed to submit transfer request.",
+        code: "TRANSFER_REQUEST_ERROR",
+      });
     }
   });
 
@@ -1847,8 +1938,14 @@ export async function createExpressApp() {
         status: "APPROVED",
       });
     } catch (err: any) {
-      console.error(`[Transfer Approve] Error for ${callerUid} / ${requestId}:`, err.message);
-      return res.status(500).json({ error: "Failed to approve transfer request." });
+      console.error(`[Transfer Approve] Error for ${callerUid} / ${requestId}:`, {
+        code: err?.code,
+        message: err?.message || String(err),
+      });
+      return res.status(500).json({
+        error: "Failed to approve transfer request.",
+        code: "TRANSFER_APPROVE_ERROR",
+      });
     }
   });
 
@@ -1896,9 +1993,32 @@ export async function createExpressApp() {
 
       return res.json({ success: true, requestId: result.requestId, status: "REJECTED" });
     } catch (err: any) {
-      console.error(`[Transfer Reject] Error for ${callerUid} / ${requestId}:`, err.message);
-      return res.status(500).json({ error: "Failed to reject transfer request." });
+      console.error(`[Transfer Reject] Error for ${callerUid} / ${requestId}:`, {
+        code: err?.code,
+        message: err?.message || String(err),
+      });
+      return res.status(500).json({
+        error: "Failed to reject transfer request.",
+        code: "TRANSFER_REJECT_ERROR",
+      });
     }
+  });
+
+  // Global JSON error handler so API errors never leak HTML 500/502 pages
+  app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const status = typeof err?.status === "number" ? err.status : (typeof err?.statusCode === "number" ? err.statusCode : 500);
+    console.error(`[API Unhandled Error] ${req.method} ${req.path}:`, {
+      status,
+      code: err?.code,
+      message: err?.message || String(err),
+    });
+    if (res.headersSent) {
+      return;
+    }
+    res.status(status).json({
+      error: status >= 500 ? "Internal server error." : (err?.message || "Bad request."),
+      code: err?.code || "API_ERROR",
+    });
   });
 
   return app;
@@ -1908,7 +2028,10 @@ export async function createExpressApp() {
 // 9. SERVER BOOTSTRAP (Dev & Production)
 // ==========================================
 async function startServer() {
-  const isServerless = process.env.NETLIFY === "true" || process.env.LAMBDA_TASK_ROOT !== undefined;
+  const isServerless =
+    process.env.NETLIFY === "true" ||
+    process.env.LAMBDA_TASK_ROOT !== undefined ||
+    process.env.AWS_LAMBDA_FUNCTION_NAME !== undefined;
   if (isServerless) {
     return;
   }
@@ -1916,6 +2039,7 @@ async function startServer() {
   const app = await createExpressApp();
 
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
