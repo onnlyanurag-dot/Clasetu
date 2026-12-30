@@ -152,6 +152,9 @@ export interface StudentDoc {
   admissionDate?: string;
   createdAt?: string;
   updatedAt?: string;
+  deleted_status?: number;
+  isDeleted?: boolean;
+  deletedAt?: any;
 }
 
 export interface AttendanceDoc {
@@ -1029,10 +1032,12 @@ export async function createExpressApp() {
         queryRef = queryRef.where("batchId", "in", assigned.slice(0, 30));
       }
       const snapshot = await queryRef.get();
-      const students: StudentDoc[] = snapshot.docs.map((d) => ({
-        id: d.id,
-        ...(d.data() as Omit<StudentDoc, "id">),
-      }));
+      const students: StudentDoc[] = snapshot.docs
+        .map((d) => ({
+          id: d.id,
+          ...(d.data() as Omit<StudentDoc, "id">),
+        }))
+        .filter((s) => s.isDeleted !== true && s.deleted_status !== 1);
       res.json(students);
     } catch (err: any) {
       console.error(`[Students GET] Error for ${instituteId}:`, err.message);
@@ -1080,6 +1085,8 @@ export async function createExpressApp() {
         feesAmount,
         feesPlan,
         admissionDate,
+        deleted_status: 0,
+        isDeleted: false,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
@@ -1174,22 +1181,18 @@ export async function createExpressApp() {
         return res.status(404).json({ error: `Student ${studentId} not found in this institute` });
       }
 
-      await docRef.delete();
+      // Soft delete so student disappears from active institute views but stays discoverable for transfers
+      await docRef.update({
+        isDeleted: true,
+        deleted_status: 1,
+        deletedAt: FieldValue.serverTimestamp(),
+        updatedAt: FieldValue.serverTimestamp(),
+      });
 
-      const feeSnap = await feesCol()
-        .where("instituteId", "==", instituteId)
-        .where("studentId", "==", studentId)
-        .get();
-      if (!feeSnap.empty) {
-        const bw = firestore.batch();
-        feeSnap.docs.forEach((d) => bw.delete(d.ref));
-        await bw.commit();
-      }
-
-      res.json({ success: true, message: `Student ${studentId} and associated fees deleted` });
+      res.json({ success: true, message: `Student ${studentId} archived and removed from active lists` });
     } catch (err: any) {
       console.error(`[Student DELETE] Error for ${instituteId}/${studentId}:`, err.message);
-      res.status(500).json({ error: "Failed to delete student" });
+      res.status(500).json({ error: "Failed to remove student" });
     }
   });
 
@@ -1703,6 +1706,7 @@ export async function createExpressApp() {
         let csv = "ID,SerialNo,Name,Parent Mobile,Batch ID,Status\n";
         snap.docs.forEach((d) => {
           const s = d.data() as StudentDoc;
+          if (s.isDeleted === true || s.deleted_status === 1) return;
           csv += [d.id, s.serialNo, s.name, s.parentMobile, s.batchId || "", s.status].map(csvEscape).join(",") + "\n";
         });
         res.setHeader("Content-Type", "text/csv");
@@ -1729,6 +1733,7 @@ export async function createExpressApp() {
   // CROSS-INSTITUTE STUDENT TRANSFERS (Admin SDK verified & atomic)
   // Keeps `students` strictly isolated to instituteId == request.auth.uid
   // -------------------------------------------------------------
+  // Intentionally searches regardless of isDeleted / deleted_status so soft-deleted students remain transferable
   async function findStudentByTransferCode(rawCode: string) {
     const directSnap = await studentsCol().doc(rawCode).get();
     if (directSnap.exists) {
@@ -1911,7 +1916,9 @@ export async function createExpressApp() {
           instituteId: toInstituteId,
           batchId: null,
           deleted_status: 0,
-          status: "ACTIVE",
+          isDeleted: false,
+          deletedAt: FieldValue.delete(),
+          status: "active",
           updatedAt: FieldValue.serverTimestamp(),
         });
 

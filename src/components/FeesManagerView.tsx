@@ -494,10 +494,11 @@ export default function FeesManagerView({
 
   };
 
-  // Filter students based on selected batch first
+  // Exclude soft-deleted students and filter based on selected batch first
+  const activeStudentsList = students.filter((s) => s.isDeleted !== true && s.deleted_status !== 1);
   const studentsFilteredByBatch = selectedBatchId 
-    ? students.filter((s) => s.batchId === selectedBatchId)
-    : students;
+    ? activeStudentsList.filter((s) => s.batchId === selectedBatchId)
+    : activeStudentsList;
 
   const filteredStudentsWithBilling = studentsFilteredByBatch.filter((student) => {
     const query = searchQuery.toLowerCase();

@@ -82,7 +82,7 @@ export default function WhatsAppCenterView({
 
   // Filter students by selected batch
   const eligibleStudents = useMemo(() => {
-    let list = students.filter(s => s.status === "active" || s.status === "ACTIVE" || !s.status);
+    let list = students.filter(s => s.isDeleted !== true && s.deleted_status !== 1 && (s.status === "active" || s.status === "ACTIVE" || !s.status));
     if (selectedBatchId) {
       list = list.filter(s => s.batchId === selectedBatchId);
     }

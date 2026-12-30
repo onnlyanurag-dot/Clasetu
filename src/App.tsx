@@ -255,7 +255,7 @@ export default function App() {
             const studentRecords: Student[] = [];
             querySnap.forEach((stSnap) => {
               const studentData = stSnap.data();
-              if (studentData.deleted_status !== 1) {
+              if (studentData.isDeleted !== true && studentData.deleted_status !== 1) {
                 const canonicalTotalFee = Number(
                   studentData.totalFee ?? studentData.totalFees ?? studentData.feesAmount ?? 0
                 ) || 0;
@@ -628,7 +628,7 @@ export default function App() {
       const studentRecords: Student[] = [];
       querySnap.forEach((stSnap) => {
         const studentData = stSnap.data();
-        if (studentData.deleted_status !== 1) {
+        if (studentData.isDeleted !== true && studentData.deleted_status !== 1) {
           studentRecords.push(studentData as Student);
         }
       });
@@ -736,6 +736,7 @@ export default function App() {
         paidAmount: 0,
         pendingFee: canonicalTotalFee,
         deleted_status: 0,
+        isDeleted: false,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp()
       });
@@ -983,6 +984,7 @@ export default function App() {
           ...persistableStudent,
           instituteId: user.uid,
           deleted_status: updatedStudent.deleted_status !== undefined ? updatedStudent.deleted_status : 0,
+          isDeleted: updatedStudent.isDeleted === true,
           updatedAt: serverTimestamp()
         }).filter(([, value]) => value !== undefined)
       );
@@ -1278,31 +1280,25 @@ export default function App() {
     const user = auth.currentUser;
     if (!user) return;
 
+    const targetStudent = students.find((s) => s.id === id || s.docId === id);
+    const targetStudentDocId = targetStudent?.docId || id;
+
     try {
-      const feesToDelete = installments.filter((inst) => inst.studentId === id);
-      const attToDelete = attendance.filter((att) => att.studentId === id && att.id);
+      // Remove from active local state immediately so it disappears from all institute views
+      setStudents((prev) =>
+        prev.filter((s) => s.id !== id && s.id !== targetStudentDocId && s.docId !== targetStudentDocId)
+      );
 
-      setStudents((prev) => prev.filter((s) => s.id !== id));
-      setInstallments((prev) => prev.filter((inst) => inst.studentId !== id));
-      setAttendance((prev) => prev.filter((att) => att.studentId !== id));
-
-      // Layer 4: delete student doc
-      await deleteDoc(doc(db, "students", id));
-
-      // Layer 6: delete student's fee docs
-      for (const inst of feesToDelete) {
-        await deleteDoc(doc(db, "fees", inst.id));
-      }
-
-      // Layer 5: delete student's attendance docs
-      for (const att of attToDelete) {
-        if (att.id) {
-          await deleteDoc(doc(db, "attendance", att.id));
-        }
-      }
+      // Layer 4: soft-delete student doc (preserve studentCode/serialNo and instituteId for transfers)
+      await updateDoc(doc(db, "students", targetStudentDocId), {
+        isDeleted: true,
+        deleted_status: 1,
+        deletedAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
     } catch (err) {
-      console.error("Failed to delete student from Firestore:", err);
-      handleFirestoreError(err, OperationType.DELETE, `students/${id}`);
+      console.error("Failed to soft-delete student in Firestore:", err);
+      handleFirestoreError(err, OperationType.UPDATE, `students/${targetStudentDocId}`);
     }
   };
 

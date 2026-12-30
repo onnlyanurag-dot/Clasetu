@@ -787,6 +787,7 @@ export default function StudentManagerView({
         batch.set(studentDocRef, {
           ...studentPayload,
           deleted_status: 0,
+          isDeleted: false,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp()
         });
@@ -853,6 +854,7 @@ export default function StudentManagerView({
 
   // Filter students array
   const filteredStudents = students.filter((s) => {
+    if (s.isDeleted === true || s.deleted_status === 1) return false;
     const query = searchQuery.toLowerCase();
     const matchesSearch = s.name.toLowerCase().includes(query) || s.parentName.toLowerCase().includes(query) || s.id.toLowerCase().includes(query);
     const matchesGrade = gradeFilter === "" || s.grade === gradeFilter;
@@ -2382,14 +2384,13 @@ export default function StudentManagerView({
                 <AlertTriangle className="w-6 h-6 text-rose-600 animate-bounce" />
               </div>
               <div>
-                <h3 className="font-display text-lg font-bold text-slate-800">Erase Student Folder?</h3>
+                <h3 className="font-display text-lg font-bold text-slate-800">Remove Student?</h3>
                 <p className="text-slate-500 text-xs mt-1 leading-relaxed">
-                  Are you absolutely sure you want to completely erase the student folder for <strong className="text-slate-800">{studentToDelete.name}</strong>?
+                  Are you sure you want to remove <strong className="text-slate-800">{studentToDelete.name}</strong> from your active institute lists?
                 </p>
                 <div className="text-rose-600 text-[11px] bg-rose-50/75 p-3 rounded-xl mt-3 font-semibold space-y-1 text-left border border-rose-100">
-                  <p>• Student record will be deleted from active lists.</p>
-                  <p>• All pending and cleared installments will be permanently erased.</p>
-                  <p>• This action is irreversible and deletes live data in Cloud Firestore.</p>
+                  <p>• The student will be hidden from dashboards, attendance, fees, and batch lists.</p>
+                  <p>• Their transfer code and history remain archived for future Student Transfer lookup.</p>
                 </div>
               </div>
               <div className="flex gap-3 pt-2">
@@ -2410,7 +2411,7 @@ export default function StudentManagerView({
                   }} 
                   className="flex-1 py-2.5 bg-rose-600 text-white font-bold rounded-xl text-xs cursor-pointer hover:bg-rose-700 transition-all shadow-md shadow-rose-200"
                 >
-                  Delete Permanently
+                  Remove Student
                 </button>
               </div>
             </div>

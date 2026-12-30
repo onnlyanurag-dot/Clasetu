@@ -71,12 +71,14 @@ export default function DashboardView({
     return () => observer.disconnect();
   }, []);
   
-  const activeStudents = students.filter(s => s.status === "active").length;
+  const activeStudents = students.filter(
+    s => s.isDeleted !== true && s.deleted_status !== 1 && (s.status === "active" || s.status === "ACTIVE")
+  ).length;
   const totalBatches = batches.length;
 
   const activeStudentIds = new Set(
     students
-      .filter(s => s.status === "active" || (!s.status && !s.deleted_status))
+      .filter(s => s.isDeleted !== true && s.deleted_status !== 1 && (s.status === "active" || s.status === "ACTIVE" || !s.status))
       .map(s => s.id)
   );
 
@@ -223,7 +225,9 @@ export default function DashboardView({
 
   // Chart Data: Batch Capacity Load
   const batchLoadData = batches.map(b => {
-    const assignedCount = students.filter(s => s.batchId === b.id && s.status === "active").length;
+    const assignedCount = students.filter(
+      s => s.batchId === b.id && s.isDeleted !== true && s.deleted_status !== 1 && (s.status === "active" || s.status === "ACTIVE")
+    ).length;
     return {
       name: b.name.split(" ")[0],
       Students: assignedCount,

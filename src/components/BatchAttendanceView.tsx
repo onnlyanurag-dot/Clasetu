@@ -89,7 +89,7 @@ export default function BatchAttendanceView({
   }, [batches, attendanceBatchId]);
 
   useEffect(() => {
-    const batchStudents = students.filter(s => s.batchId === attendanceBatchId && (s.status === "active" || s.status === "ACTIVE" || !s.status));
+    const batchStudents = students.filter(s => s.isDeleted !== true && s.deleted_status !== 1 && s.batchId === attendanceBatchId && (s.status === "active" || s.status === "ACTIVE" || !s.status));
     const initial: { [studentId: string]: "Present" | "Absent" } = {};
     batchStudents.forEach(s => {
       const existing = attendance.find(a => a.date === attendanceDate && a.studentId === s.id);
@@ -249,11 +249,11 @@ export default function BatchAttendanceView({
 
   // Compute timing slot analytics
   const totalSlots = batches.length;
-  const totalEnrolled = students.filter((s) => s.batchId && s.status === "active").length;
+  const totalEnrolled = students.filter((s) => s.isDeleted !== true && s.deleted_status !== 1 && s.batchId && (s.status === "active" || s.status === "ACTIVE")).length;
   const totalCapacity = batches.reduce((acc, b) => acc + (b.capacity || 0), 0);
 
   const selectedBatchObj = batches.find(b => b.id === attendanceBatchId);
-  const enrolledInSelectedBatch = students.filter(s => s.batchId === attendanceBatchId && (s.status === "active" || s.status === "ACTIVE" || !s.status));
+  const enrolledInSelectedBatch = students.filter(s => s.isDeleted !== true && s.deleted_status !== 1 && s.batchId === attendanceBatchId && (s.status === "active" || s.status === "ACTIVE" || !s.status));
   const absentStudentsInBatch = enrolledInSelectedBatch.filter(s => (batchRecords[s.id] || "Present") === "Absent");
   const presentStudentsInBatch = enrolledInSelectedBatch.filter(s => (batchRecords[s.id] || "Present") === "Present");
 
@@ -694,7 +694,7 @@ export default function BatchAttendanceView({
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
             {batches.map((b) => {
-              const studentsInBatch = students.filter((s) => s.batchId === b.id && s.status === "active");
+              const studentsInBatch = students.filter((s) => s.isDeleted !== true && s.deleted_status !== 1 && s.batchId === b.id && (s.status === "active" || s.status === "ACTIVE"));
               const isOverCapacity = studentsInBatch.length > b.capacity;
 
               return (

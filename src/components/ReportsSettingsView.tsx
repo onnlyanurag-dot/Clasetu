@@ -490,7 +490,10 @@ export default function ReportsSettingsView({
           const batch = writeBatch(db);
           for (const sid of chunk) {
             batch.update(doc(db, "students", sid), {
-              deleted_status: 1
+              isDeleted: true,
+              deleted_status: 1,
+              deletedAt: serverTimestamp(),
+              updatedAt: serverTimestamp()
             });
           }
           await batch.commit();
@@ -716,7 +719,7 @@ export default function ReportsSettingsView({
     try {
       const sanitizedInstName = (settings.name || "institute").toLowerCase().replace(/[^a-zA-Z0-9_-]/g, "_");
       const todayStr = new Date().toISOString().split("T")[0];
-      const activeStudents = (students || []).filter((s) => s.deleted_status !== 1);
+      const activeStudents = (students || []).filter((s) => s.isDeleted !== true && s.deleted_status !== 1);
       const studentMap = new Map(activeStudents.map((s) => [s.id, s]));
       const batchMap = new Map((batches || []).map((b) => [b.id, b]));
 

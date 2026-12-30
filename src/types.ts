@@ -58,6 +58,8 @@ export interface Student {
   createdAt?: any;
   updatedAt?: any;
   deleted_status?: number;
+  isDeleted?: boolean;
+  deletedAt?: any;
   class?: string;
   classLevel?: string;
 }

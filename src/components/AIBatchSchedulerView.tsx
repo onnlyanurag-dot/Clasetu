@@ -48,13 +48,15 @@ export default function AIBatchSchedulerView({
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const activeStudentsList = students.filter((s) => s.isDeleted !== true && s.deleted_status !== 1);
+
   // Derive unique student grades for the grade filter list
   const uniqueGrades = Array.from(
-    new Set(students.map((s) => s.grade).filter(Boolean))
+    new Set(activeStudentsList.map((s) => s.grade).filter(Boolean))
   ).sort();
 
   // Filter students based on Search, Grade, and Batch
-  const filteredStudents = students.filter((student) => {
+  const filteredStudents = activeStudentsList.filter((student) => {
     // 1. Search filter (match name, parent name, or ID)
     const matchesSearch = 
       student.name.toLowerCase().includes(searchTerm.toLowerCase()) ||
@@ -80,10 +82,10 @@ export default function AIBatchSchedulerView({
   });
 
   // Calculate stats for active students
-  const totalStudentsCount = students.length;
-  const activeStudentsCount = students.filter(s => s.status === "active").length;
-  const assignedCount = students.filter(s => s.batchId).length;
-  const unassignedCount = students.filter(s => !s.batchId).length;
+  const totalStudentsCount = activeStudentsList.length;
+  const activeStudentsCount = activeStudentsList.filter(s => s.status === "active" || s.status === "ACTIVE").length;
+  const assignedCount = activeStudentsList.filter(s => s.batchId).length;
+  const unassignedCount = activeStudentsList.filter(s => !s.batchId).length;
 
   // Format student avatar
   const getAvatarProps = (name: string) => {
